@@ -18,14 +18,25 @@ use super::protocol::{
 };
 use super::publishers::Publishers;
 use super::sensor_stream::{
-    self, DecodeError, Frame, HELLO_LEN, HelloReply, Kind, decode_frame, decode_hello_reply,
-    encode_hello,
+    self, Battery, DecodeError, Frame, HELLO_LEN, Health, HelloReply, Imu, JointFault, JointFaults,
+    JointTemps, Joints, Kind, MAX_JOINTS, MAX_PACKS, Pack, Request, State, Value, decode_frame,
+    decode_hello_reply, encode_hello,
 };
 use super::session::UdpSession;
+use super::text_reply::{self, Reply, StateLine, StatusUpdate};
 
-// Sleeps in the kernel's recv while idle, but wakes every 100 ms to check `running`. Also how
-// long the stream may be quiet before the controller's state counts as unknown.
-const RECV_TIMEOUT: Duration = Duration::from_millis(100);
+// Sleeps in the kernel's recv while idle, but wakes this often to look at the controller's
+// text replies (which arrive on the other socket, 20 a second) and to check `running`.
+const RECV_TIMEOUT: Duration = Duration::from_millis(5);
+// The stream sends 200 datagrams a second: this long without one and it counts as down.
+// The same 100 ms after which this node has always called the controller's state unknown.
+const STREAM_FRESH: Duration = Duration::from_millis(100);
+// The controller repeats its status and request lines once a second when nothing changes:
+// this long without both and its text replies count as gone (someone else is talking to it).
+const TEXT_FRESH: Duration = Duration::from_millis(2500);
+// With the stream down and no text reply for this long, ask the commander to make the
+// controller answer this node; at most this often.
+const LISTEN_PERIOD: Duration = Duration::from_secs(1);
 const LOG_THROTTLE: Duration = Duration::from_secs(1);
 // motor_states arrives at the controller's stream rate, ~200 Hz, and every subscriber pays
 // for each message: syncai_robot_state folds it into a 1 Hz RobotState and the backend into a
@@ -143,6 +154,273 @@ impl Link {
     }
 }
 
+/// Where this node's picture of the controller comes from right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The sensor stream: everything, 200 times a second
+    Stream,
+    /// The controller's text replies, while the stream is down: the same things at 20 Hz
+    Text,
+    /// Neither: nothing is published, and the commander is told the state is unknown
+    Unknown,
+}
+
+/// The stream whenever it is flowing. Otherwise the text replies, but only ones that arrived
+/// after the last stream datagram: switching source must never step back in time. Pure.
+fn source(stream_at: Option<Instant>, text_at: Option<Instant>, now: Instant) -> Source {
+    let within = |at: Option<Instant>, limit: Duration| {
+        at.is_some_and(|at| now.saturating_duration_since(at) <= limit)
+    };
+    if within(stream_at, STREAM_FRESH) {
+        Source::Stream
+    } else if within(text_at, TEXT_FRESH) && text_at > stream_at {
+        Source::Text
+    } else {
+        Source::Unknown
+    }
+}
+
+/// What the controller's text replies have said so far, as the same [`Frame`] the stream
+/// carries, so that everything downstream of a frame is shared by both sources. Pure.
+#[derive(Debug, Default)]
+struct TextView {
+    status: StatusUpdate,
+    status_at: Option<Instant>,
+    request: Option<Request>,
+    request_at: Option<Instant>,
+}
+
+impl TextView {
+    /// Takes one reply in. Returns what it adds: the state for a status or request line, the
+    /// sensor values too for a values line, nothing for anything else.
+    fn absorb(&mut self, reply: Reply, now: Instant) -> Option<Frame> {
+        match reply {
+            Reply::Status(update) => {
+                self.merge(update);
+                self.status_at = Some(now);
+                Some(self.frame(None))
+            }
+            Reply::Request(request) => {
+                self.request = request;
+                self.request_at = Some(now);
+                Some(self.frame(None))
+            }
+            Reply::State(line) => Some(self.frame(Some(&line))),
+            Reply::Other => None,
+        }
+    }
+
+    /// A status line may come in parts: each field replaces what was known, others stay.
+    fn merge(&mut self, update: StatusUpdate) {
+        let known = &mut self.status;
+        known.behavior = update.behavior.or(known.behavior);
+        known.moving_to = update.moving_to.or(known.moving_to);
+        known.stop = update.stop.or(known.stop);
+        known.motors = update.motors.or(known.motors);
+        known.imu = update.imu.or(known.imu);
+        known.bms = update.bms.or(known.bms);
+        known.unseen_joints = update.unseen_joints.or(known.unseen_joints);
+    }
+
+    /// When the older of the status and the request line arrived: the state needs both.
+    fn at(&self) -> Option<Instant> {
+        let (status, request) = self.status_at.zip(self.request_at)?;
+        Some(status.min(request))
+    }
+
+    /// The controller's state, when the status said what runs and why it is or is not
+    /// stopped in words this node knows.
+    fn state(&self) -> Option<State> {
+        Some(State {
+            stop: self.status.stop??,
+            behavior: self.status.behavior?,
+            moving_to: self.status.moving_to?,
+            request: self.request,
+        })
+    }
+
+    fn frame(&self, line: Option<&StateLine>) -> Frame {
+        let state = self.state();
+        let Some(line) = line else {
+            return Frame {
+                state,
+                ..Frame::default()
+            };
+        };
+        let health = |device: Option<Health>| device.unwrap_or(Health::NotSeen);
+        // A joint the controller has had no feedback from prints as 0: not a measurement
+        let unseen = self.status.unseen_joints.unwrap_or(0);
+        let seen = |mut values: [Value; MAX_JOINTS]| {
+            for (joint, slot) in values.iter_mut().enumerate() {
+                if unseen & (1u64 << joint) != 0 {
+                    *slot = None;
+                }
+            }
+            values
+        };
+        let mut faults = JointFaults {
+            count: 0,
+            entries: [JointFault::default(); MAX_JOINTS],
+        };
+        let reported = line.fault.iter().take(usize::from(line.count)).enumerate();
+        for (joint, cause) in reported.filter(|(_, cause)| **cause != 0) {
+            faults.entries[usize::from(faults.count)] = JointFault {
+                joint: joint as u8,
+                cause: *cause,
+                detail: 0,
+            };
+            faults.count += 1;
+        }
+        Frame {
+            imu: Some(Imu {
+                health: health(self.status.imu),
+                rpy: line.rpy,
+                omega: line.omega,
+                acc: line.acc,
+            }),
+            joints: Some(Joints {
+                health: health(self.status.motors),
+                count: line.count,
+                position: seen(line.q),
+                velocity: seen(line.dq),
+                torque: seen(line.tau),
+            }),
+            temps: Some(JointTemps {
+                count: line.count,
+                motor: line.motor_c,
+                driver: [None; MAX_JOINTS],
+            }),
+            faults: Some(faults),
+            battery: Some(Battery {
+                health: health(self.status.bms),
+                system: Pack {
+                    voltage: line.batt_v,
+                    current: line.batt_a,
+                    soc: line.soc,
+                    max_temp: line.batt_c,
+                    ..Pack::UNKNOWN
+                },
+                pack_count: 0,
+                packs: [Pack::UNKNOWN; MAX_PACKS],
+            }),
+            state,
+            ..Frame::default()
+        }
+    }
+}
+
+/// What the loop is to do about what just came in.
+#[derive(Debug, PartialEq)]
+enum Effect {
+    /// Publish this frame's state, and its sensor values too when `sensors`. `lost` stream
+    /// datagrams never arrived before it.
+    Publish {
+        frame: Box<Frame>,
+        sensors: bool,
+        lost: u32,
+    },
+    /// Nothing is known about the controller any more: say so to the commander
+    Unknown,
+    /// Ask the commander to make the controller answer this node
+    Listen,
+    Switched {
+        from: Source,
+        to: Source,
+    },
+    Session(HelloReply),
+    Malformed(DecodeError),
+    Skipped(Dropped),
+}
+
+/// Everything telemetry decides, with no socket, clock or ROS in it: datagrams and time go in,
+/// [`Effect`]s come out.
+#[derive(Debug)]
+struct Intake {
+    link: Link,
+    text: TextView,
+    /// When the last usable stream datagram arrived
+    stream_at: Option<Instant>,
+    source: Source,
+    listen: Every,
+}
+
+impl Intake {
+    fn new(first_nonce: u64) -> Self {
+        Self {
+            link: Link::new(first_nonce),
+            text: TextView::default(),
+            stream_at: None,
+            source: Source::Unknown,
+            listen: Every::default(),
+        }
+    }
+
+    /// A datagram on the stream socket.
+    fn on_stream(&mut self, bytes: &[u8], now: Instant) -> Vec<Effect> {
+        match self.link.receive(bytes) {
+            Received::Frame { frame, lost } => {
+                self.stream_at = Some(now);
+                let mut effects = self.refresh(now);
+                effects.push(Effect::Publish {
+                    frame,
+                    sensors: true,
+                    lost,
+                });
+                effects
+            }
+            Received::Session(reply) => vec![Effect::Session(reply)],
+            Received::Keepalive => Vec::new(),
+            Received::Dropped(Dropped::Malformed(e)) => vec![Effect::Malformed(e)],
+            Received::Dropped(why) => vec![Effect::Skipped(why)],
+        }
+    }
+
+    /// A datagram on the command socket: one of the controller's text replies. Always taken
+    /// in, so the text picture is current the moment the stream stops; published only while
+    /// the text replies are the source.
+    fn on_reply(&mut self, text: &str, now: Instant) -> Vec<Effect> {
+        let Some(frame) = self.text.absorb(text_reply::parse(text), now) else {
+            return Vec::new();
+        };
+        let mut effects = self.refresh(now);
+        if self.source == Source::Text {
+            effects.push(Effect::Publish {
+                sensors: frame.joints.is_some(),
+                frame: Box::new(frame),
+                lost: 0,
+            });
+        }
+        effects
+    }
+
+    /// Time passed.
+    fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        let mut effects = self.refresh(now);
+        let hears_text = self
+            .text
+            .at()
+            .is_some_and(|at| now.saturating_duration_since(at) < LISTEN_PERIOD);
+        let needs_text = self.source != Source::Stream && !hears_text;
+        if needs_text && self.listen.is_due(LISTEN_PERIOD, now) {
+            effects.push(Effect::Listen);
+        }
+        effects
+    }
+
+    fn refresh(&mut self, now: Instant) -> Vec<Effect> {
+        let to = source(self.stream_at, self.text.at(), now);
+        if to == self.source {
+            return Vec::new();
+        }
+        let from = std::mem::replace(&mut self.source, to);
+        let mut effects = vec![Effect::Switched { from, to }];
+        if to == Source::Unknown {
+            effects.push(Effect::Unknown);
+        }
+        effects
+    }
+}
+
 /// Steps a deadline by whole periods, not from the moment of sending, so jitter in the ~5 ms
 /// stream spacing does not stretch every period to the sample after it; after a gap longer
 /// than a period (no stream) it restarts from now rather than bursting to catch up.
@@ -182,6 +460,8 @@ pub struct TelemetryContext {
     pub policy: Arc<PolicyMode>,
     /// Where hellos go: the controller's stream port
     pub controller: SocketAddr,
+    /// A second handle to the command socket: the controller's text replies arrive on it
+    pub replies: UdpSocket,
     pub clock: Clock,
     pub logger: Logger,
 }
@@ -193,9 +473,12 @@ impl TelemetryWorker {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos() as u64);
+        // Shared with the commander's handle: its sends stop waiting too, which a UDP send
+        // does not do anyway unless the send buffer is full
+        context.replies.set_nonblocking(true)?;
         let mut telemetry = TelemetryLoop {
             context,
-            link: Link::new(nonce),
+            intake: Intake::new(nonce),
             hello: Every::default(),
             low_rate: Every::default(),
             battery_due: Every::default(),
@@ -211,7 +494,7 @@ impl TelemetryWorker {
 
 struct TelemetryLoop {
     context: TelemetryContext,
-    link: Link,
+    intake: Intake,
     hello: Every,
     low_rate: Every,
     battery_due: Every,
@@ -221,7 +504,7 @@ struct TelemetryLoop {
 
 impl TelemetryLoop {
     fn run(&mut self, socket: &UdpSocket, running: &AtomicBool) {
-        // One stream datagram is at most 1472 bytes
+        // One stream datagram is at most 1472 bytes, and so is one text reply
         let mut buf = [0u8; 2048];
 
         while running.load(Ordering::Relaxed) {
@@ -233,36 +516,38 @@ impl TelemetryLoop {
                 self.publish_battery();
             }
 
-            let (n, from) = match socket.recv_from(&mut buf) {
-                Ok(r) => r,
-                // Timed out: the stream is quiet, so nothing is known about the controller
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    self.battery = None;
-                    self.context.command.feedback(None);
-                    continue;
+            match socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let effects = self.intake.on_stream(&buf[..n], Instant::now());
+                    self.apply(effects, from);
                 }
-                Err(e) => {
-                    log_warn!(
-                        self.context.logger.throttle(LOG_THROTTLE),
-                        "[Telemetry] recv failed: {e}"
-                    );
-                    continue;
-                }
+                Err(e) if is_timeout(&e) => {}
+                Err(e) => log_warn!(
+                    self.context.logger.throttle(LOG_THROTTLE),
+                    "[Telemetry] recv failed: {e}"
+                ),
+            }
+            self.read_replies(&mut buf);
+            let effects = self.intake.tick(Instant::now());
+            self.apply(effects, self.context.controller);
+        }
+    }
+
+    /// Takes in every text reply that is waiting, without waiting for one. The socket is
+    /// connected to the controller's command port, so the kernel only delivers datagrams
+    /// that come from there.
+    fn read_replies(&mut self, buf: &mut [u8]) {
+        while let Ok((n, from)) = self.context.replies.recv_from(buf) {
+            let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+                continue;
             };
-            let received = self.link.receive(&buf[..n]);
-            self.handle(received, from);
+            let effects = self.intake.on_reply(text, Instant::now());
+            self.apply(effects, from);
         }
     }
 
     fn send_hello(&mut self, socket: &UdpSocket) {
-        let hello = self.link.hello();
+        let hello = self.intake.link.hello();
         if let Err(e) = socket.send_to(&hello, self.context.controller) {
             log_warn!(
                 self.context.logger.throttle(LOG_THROTTLE),
@@ -272,22 +557,27 @@ impl TelemetryLoop {
         }
     }
 
-    fn handle(&mut self, received: Received, from: SocketAddr) {
+    fn apply(&mut self, effects: Vec<Effect>, from: SocketAddr) {
+        for effect in effects {
+            self.apply_one(effect, from);
+        }
+    }
+
+    fn apply_one(&mut self, effect: Effect, from: SocketAddr) {
         let logger = self.context.logger.clone();
-        match received {
-            Received::Frame { frame, lost } => {
-                // An arriving datagram is the proof that the link is alive; lost ones before
-                // it count as errors in the monitor's table
-                self.context.health.record_telemetry(from, lost > 0);
-                if lost > 0 {
-                    log_warn!(
-                        logger.throttle(LOG_THROTTLE),
-                        "[Telemetry] {lost} stream datagram(s) lost"
-                    );
-                }
-                self.publish_frame(&frame);
+        match effect {
+            Effect::Publish {
+                frame,
+                sensors,
+                lost,
+            } => self.publish_frame(&frame, sensors, lost, from),
+            Effect::Unknown => {
+                self.battery = None;
+                self.context.command.feedback(None);
             }
-            Received::Session(reply) => {
+            Effect::Listen => self.context.command.listen(),
+            Effect::Switched { from, to } => self.switched(from, to),
+            Effect::Session(reply) => {
                 log_info!(
                     &logger,
                     "[Telemetry] Controller session {:#x}: model {}, {} joints, {} battery \
@@ -299,8 +589,7 @@ impl TelemetryLoop {
                     reply.keepalive_ms,
                 );
             }
-            Received::Keepalive => {}
-            Received::Dropped(Dropped::Malformed(e)) => {
+            Effect::Malformed(e) => {
                 self.context.health.record_telemetry(from, true);
                 log_warn!(
                     logger.throttle(LOG_THROTTLE),
@@ -308,15 +597,57 @@ impl TelemetryLoop {
                 );
             }
             // Expected around a controller restart and at startup: the next hello settles it
-            Received::Dropped(why) => {
+            Effect::Skipped(why) => {
                 log_debug!(&logger, "[Telemetry] Skipping datagram: {why:?}");
             }
         }
     }
 
-    /// Publishes what one datagram carries. A part the datagram does not carry is not
-    /// published: nothing is filled in from an earlier datagram.
-    fn publish_frame(&mut self, frame: &Frame) {
+    fn publish_frame(&mut self, frame: &Frame, sensors: bool, lost: u32, from: SocketAddr) {
+        if sensors {
+            // An arriving datagram is the proof that the link is alive; lost ones before it
+            // count as errors in the monitor's table
+            self.context.health.record_telemetry(from, lost > 0);
+            self.publish_sensors(frame);
+        }
+        if lost > 0 {
+            log_warn!(
+                self.context.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] {lost} stream datagram(s) lost"
+            );
+        }
+        self.publish_state(frame.state);
+    }
+
+    /// The source changed: the battery reading of the old one is not carried over, the
+    /// monitor's table shows the new one, and the log says what happened (at most once a
+    /// second, so a stream hovering at its timeout cannot flood it).
+    fn switched(&mut self, from: Source, to: Source) {
+        self.battery = None;
+        self.context
+            .health
+            .set_telemetry_from_text(to == Source::Text);
+        let meaning = match to {
+            Source::Stream => "the sensor stream is flowing: all topics at the stream's rate",
+            Source::Text => {
+                "the sensor stream is down, using the controller's text replies: imu, \
+                 motor_states and mode drop to 20 Hz. Check ROBOTDOG_SENSOR_STREAM_TARGET on \
+                 the controller if this is not intended"
+            }
+            Source::Unknown => {
+                "nothing is heard from the controller: nothing is published and requests \
+                 that need its state are not sent"
+            }
+        };
+        log_warn!(
+            self.context.logger.throttle(LOG_THROTTLE),
+            "[Telemetry] Controller data source {from:?} -> {to:?}: {meaning}"
+        );
+    }
+
+    /// Publishes the sensor values one frame carries. A part the frame does not carry is not
+    /// published: nothing is filled in from an earlier frame.
+    fn publish_sensors(&mut self, frame: &Frame) {
         if let Some(imu) = frame.imu.as_ref().and_then(protocol::imu_reading) {
             self.publish_imu(&imu);
         }
@@ -332,24 +663,26 @@ impl TelemetryLoop {
             }
         }
         self.battery = frame.battery.as_ref().and_then(protocol::battery_reading);
+    }
 
-        let state = frame.state.as_ref();
+    /// Publishes `mode` and hands the state to the commander.
+    fn publish_state(&mut self, state: Option<State>) {
         if state.is_none() {
             log_warn!(
                 self.context.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] The stream carries no controller state this node understands: \
+                "[Telemetry] The controller's data carries no state this node understands: \
                  mode reports motion 8 and requests that need the state are not sent"
             );
         }
         let msg = Int32MultiArray {
             data: vec![
                 i32::from(self.context.policy.get()),
-                protocol::motion_state(state),
+                protocol::motion_state(state.as_ref()),
             ],
             ..Default::default()
         };
         self.publish(&self.context.publishers.mode, msg, "mode");
-        self.context.command.feedback(frame.state);
+        self.context.command.feedback(state);
     }
 
     fn publish_imu(&self, imu: &ImuReading) {
@@ -467,6 +800,13 @@ impl TelemetryLoop {
             nanosec: nsec.rem_euclid(1_000_000_000) as u32,
         }
     }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
 }
 
 #[cfg(test)]
@@ -681,5 +1021,384 @@ mod tests {
             .filter(|i| every.is_due(BATTERY_PERIOD, start + ms(i * 5)))
             .count();
         assert_eq!(kept, 100);
+    }
+
+    // ---- the controller's text replies as a second source ----
+
+    use super::super::sensor_stream::Stop;
+    use super::super::text_reply::samples::{REQUEST_DONE, STATE, STATUS_STOPPED, STATUS_WALKING};
+
+    /// A values line with every part filled in: temperatures, two faults, a battery.
+    const STATE_FULL: &str = "kind=state seq=7 age_ms=0 rpy=0.1,0.2,0.3 omega=1,2,3 \
+        acc=0.5,0.25,9.75 q=1,2,3,4,5,6,7,8,9,10,11,12 dq=0,0,0,0,0,0,0,0,0,0,0,0.5 \
+        tau=0,0,0,0,0,0,0,0,0,0,0,-2.5 motor_c=40,41,42,43,44,45,46,47,48,49,50,? \
+        fault=0,0,6,0,0,0,0,0,0,0,0,2 soc=80 batt_v=50.5 batt_a=-3.5 batt_c=31";
+    const STATUS_BATTERY: &str = "kind=status behavior=stand moving_to=- stop=- \
+        motors_health=ok imu_health=ok bms_health=ok unseen_joints=1,4";
+
+    fn at(start: Instant, millis: u64) -> Instant {
+        start + ms(millis)
+    }
+
+    #[test]
+    fn the_stream_wins_whenever_it_flows_then_text_newer_than_it_then_nothing() {
+        let t = Instant::now();
+        let now = at(t, 10_000);
+        let ago = |millis: u64| Some(now - ms(millis));
+        // (last stream datagram, last text, expected)
+        let table = [
+            (None, None, Source::Unknown),
+            (ago(0), None, Source::Stream),
+            (ago(100), ago(0), Source::Stream),
+            (ago(101), None, Source::Unknown),
+            (ago(101), ago(0), Source::Text),
+            (None, ago(2500), Source::Text),
+            (None, ago(2501), Source::Unknown),
+            // Text heard before the stream stopped says nothing about now
+            (ago(101), ago(102), Source::Unknown),
+            (ago(101), ago(101), Source::Unknown),
+        ];
+        for (stream, text, expected) in table {
+            assert_eq!(source(stream, text, now), expected, "{stream:?} {text:?}");
+        }
+    }
+
+    fn view(lines: &[&str], now: Instant) -> (TextView, Option<Frame>) {
+        let mut view = TextView::default();
+        let mut last = None;
+        for line in lines {
+            last = view.absorb(text_reply::parse(line), now);
+        }
+        (view, last)
+    }
+
+    #[test]
+    fn the_state_needs_both_the_status_and_the_request_line() {
+        let now = Instant::now();
+        let (status_only, frame) = view(&[STATUS_WALKING], now);
+        assert_eq!(status_only.at(), None);
+        // Known behaviour, and "no request line yet" reads as no request
+        let state = frame.unwrap().state.unwrap();
+        assert_eq!(state.behavior, Name::new("rl_fcn").unwrap());
+        assert_eq!(state.request, None);
+
+        let mut both = status_only;
+        let frame = both.absorb(text_reply::parse(REQUEST_DONE), now + ms(40));
+        // As old as the older of the two
+        assert_eq!(both.at(), Some(now));
+        let state = frame.unwrap().state.unwrap();
+        assert_eq!(state.stop, Stop::Running);
+        assert_eq!(state.moving_to, None);
+        let request = state.request.unwrap();
+        assert_eq!(
+            (request.seq, request.target),
+            (11606, Name::new("rl_fcn").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_stopped_controller_reads_as_stopped_with_its_reason() {
+        let (_, frame) = view(&[STATUS_STOPPED], Instant::now());
+        let state = frame.unwrap().state.unwrap();
+        assert_eq!(state.stop, Stop::Operator);
+        assert_eq!(protocol::motion_state(Some(&state)), 3);
+    }
+
+    #[test]
+    fn a_stop_reason_this_node_does_not_know_leaves_the_state_unknown() {
+        let odd = "kind=status behavior=rest moving_to=- stop=struck_by_lightning";
+        let (_, frame) = view(&[odd], Instant::now());
+        assert_eq!(frame.unwrap().state, None);
+    }
+
+    #[test]
+    fn a_status_sent_in_parts_adds_up_and_a_later_part_does_not_erase_an_earlier_one() {
+        let first = "kind=status line=4 part=1/2 behavior=stand moving_to=rl_fcn stop=- \
+            imu_health=ok motors_health=stale bms_health=ok unseen_joints=3";
+        let second = "kind=status line=4 part=2/2 failure=-";
+        let (view, frame) = view(&[first, second], Instant::now());
+        let state = frame.unwrap().state.unwrap();
+        assert_eq!(state.behavior, Name::new("stand").unwrap());
+        assert_eq!(state.moving_to, Name::new("rl_fcn"));
+        assert_eq!(state.stop, Stop::Running);
+        let known = view.status;
+        assert_eq!(
+            (known.imu, known.motors, known.bms),
+            (Some(Health::Ok), Some(Health::Stale), Some(Health::Ok))
+        );
+        assert_eq!(known.unseen_joints, Some(1 << 3));
+    }
+
+    #[test]
+    fn a_later_status_replaces_what_an_earlier_one_said() {
+        let (view, frame) = view(&[STATUS_BATTERY, STATUS_STOPPED], Instant::now());
+        let state = frame.unwrap().state.unwrap();
+        assert_eq!(state.behavior, Name::new("rest").unwrap());
+        assert_eq!(state.stop, Stop::Operator);
+        assert_eq!(view.status.bms, Some(Health::Absent));
+        assert_eq!(view.status.unseen_joints, Some(0));
+    }
+
+    #[test]
+    fn a_status_or_request_line_carries_no_sensor_values() {
+        let (_, frame) = view(&[STATUS_WALKING, REQUEST_DONE], Instant::now());
+        let frame = frame.unwrap();
+        assert!(frame.imu.is_none() && frame.joints.is_none() && frame.battery.is_none());
+        assert!(frame.temps.is_none() && frame.faults.is_none());
+    }
+
+    #[test]
+    fn a_values_line_gives_the_same_readings_the_stream_would() {
+        let (_, frame) = view(&[STATUS_BATTERY, STATE_FULL], Instant::now());
+        let frame = frame.unwrap();
+
+        let imu = protocol::imu_reading(frame.imu.as_ref().unwrap()).unwrap();
+        assert_eq!(imu.rpy, [0.1, 0.2, 0.3]);
+        assert_eq!(imu.gyroscope, [1.0, 2.0, 3.0]);
+        assert_eq!(imu.accelerometer, [0.5, 0.25, 9.75]);
+
+        let joints = protocol::joint_readings(
+            frame.joints.as_ref().unwrap(),
+            frame.temps.as_ref(),
+            frame.faults.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            (joints[0].q, joints[0].temperature, joints[0].seen),
+            (1.0, 40, true)
+        );
+        assert_eq!(
+            (joints[11].q, joints[11].dq, joints[11].tau),
+            (12.0, 0.5, -2.5)
+        );
+        assert_eq!(frame.joints.as_ref().unwrap().health, Health::Ok);
+        // "?" is not a temperature; fault codes land on their own joints
+        assert_eq!(joints[11].temperature, 0);
+        let errors: Vec<u16> = joints.iter().map(|j| j.error).collect();
+        assert_eq!(errors, [0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        // unseen_joints=1,4: printed as numbers by the controller, but not measurements
+        let unseen: Vec<usize> = (0..NUM_DOF).filter(|i| !joints[*i].seen).collect();
+        assert_eq!(unseen, [1, 4]);
+        assert_eq!((joints[1].q, joints[4].q), (0.0, 0.0));
+
+        let battery = protocol::battery_reading(frame.battery.as_ref().unwrap()).unwrap();
+        assert_eq!(battery.voltage, 50.5);
+        assert_eq!(battery.current, -3.5);
+        assert_eq!(battery.percentage, 0.8);
+        assert_eq!(battery.temperature, 31.0);
+    }
+
+    #[test]
+    fn devices_the_status_does_not_call_healthy_publish_nothing() {
+        // The captured sim has no BMS (bms_health=absent) and prints soc=-
+        let (_, frame) = view(&[STATUS_WALKING, STATE], Instant::now());
+        let frame = frame.unwrap();
+        assert!(protocol::imu_reading(frame.imu.as_ref().unwrap()).is_some());
+        assert!(protocol::battery_reading(frame.battery.as_ref().unwrap()).is_none());
+
+        // No status yet: nothing says the IMU is usable
+        let (_, frame) = view(&[STATE], Instant::now());
+        let frame = frame.unwrap();
+        assert!(protocol::imu_reading(frame.imu.as_ref().unwrap()).is_none());
+        assert_eq!(frame.joints.as_ref().unwrap().health, Health::NotSeen);
+        assert_eq!(frame.state, None);
+    }
+
+    #[test]
+    fn other_lines_add_nothing() {
+        let (_, frame) = view(
+            &["kind=event what=started", "", "\u{0}garbage"],
+            Instant::now(),
+        );
+        assert_eq!(frame, None);
+    }
+
+    /// An intake with a confirmed stream session.
+    fn intake() -> Intake {
+        let mut intake = Intake::new(100);
+        intake.link.hello();
+        let effects = intake.on_stream(&reply(101, SESSION), Instant::now());
+        assert!(matches!(effects[..], [Effect::Session(_)]));
+        intake
+    }
+
+    fn kinds(effects: &[Effect]) -> Vec<&'static str> {
+        effects
+            .iter()
+            .map(|effect| match effect {
+                Effect::Publish { sensors: true, .. } => "sensors+state",
+                Effect::Publish { sensors: false, .. } => "state",
+                Effect::Unknown => "unknown",
+                Effect::Listen => "listen",
+                Effect::Switched {
+                    to: Source::Stream, ..
+                } => "->stream",
+                Effect::Switched {
+                    to: Source::Text, ..
+                } => "->text",
+                Effect::Switched {
+                    to: Source::Unknown,
+                    ..
+                } => "->unknown",
+                Effect::Session(_) => "session",
+                Effect::Malformed(_) => "malformed",
+                Effect::Skipped(_) => "skipped",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn with_nothing_heard_it_asks_to_be_answered_once_a_second() {
+        let t = Instant::now();
+        let mut intake = Intake::new(100);
+        assert_eq!(kinds(&intake.tick(t)), ["listen"]);
+        assert_eq!(kinds(&intake.tick(at(t, 5))), [""; 0]);
+        assert_eq!(kinds(&intake.tick(at(t, 999))), [""; 0]);
+        assert_eq!(kinds(&intake.tick(at(t, 1000))), ["listen"]);
+    }
+
+    #[test]
+    fn text_replies_become_the_source_once_status_and_request_are_both_in() {
+        let t = Instant::now();
+        let mut intake = Intake::new(100);
+        assert_eq!(kinds(&intake.on_reply(STATUS_WALKING, t)), [""; 0]);
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 1))), [""; 0]);
+        assert_eq!(
+            kinds(&intake.on_reply(REQUEST_DONE, at(t, 2))),
+            ["->text", "state"]
+        );
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 50))), ["sensors+state"]);
+        // Heard within the second: no need to ask
+        assert_eq!(kinds(&intake.tick(at(t, 900))), [""; 0]);
+        // The controller repeats both lines every second; when it stops answering this node
+        // (someone else spoke to it), ask again, and give up at 2.5 s
+        assert_eq!(kinds(&intake.tick(at(t, 999))), [""; 0]);
+        assert_eq!(kinds(&intake.tick(at(t, 1000))), ["listen"]);
+        assert_eq!(kinds(&intake.tick(at(t, 2500))), ["listen"]);
+        assert_eq!(kinds(&intake.tick(at(t, 2501))), ["->unknown", "unknown"]);
+        // Values lines alone do not bring it back: they carry no state
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 2600))), [""; 0]);
+    }
+
+    #[test]
+    fn a_published_text_frame_carries_the_state_the_commander_needs() {
+        let t = Instant::now();
+        let mut intake = Intake::new(100);
+        intake.on_reply(STATUS_WALKING, t);
+        intake.on_reply(REQUEST_DONE, t);
+        let effects = intake.on_reply(STATE, at(t, 50));
+        let [Effect::Publish { frame, lost, .. }] = &effects[..] else {
+            panic!("expected one publish, got {effects:?}");
+        };
+        assert_eq!(*lost, 0);
+        let state = frame.state.unwrap();
+        assert_eq!(protocol::motion_state(Some(&state)), 1);
+        assert_eq!(state.request.unwrap().seq, 11606);
+    }
+
+    #[test]
+    fn while_the_stream_flows_text_is_taken_in_but_not_published_and_nobody_is_asked() {
+        let t = Instant::now();
+        let mut intake = intake();
+        assert_eq!(
+            kinds(&intake.on_stream(&data(SESSION, 1), t)),
+            ["->stream", "sensors+state"]
+        );
+        assert_eq!(kinds(&intake.on_reply(STATUS_WALKING, at(t, 1))), [""; 0]);
+        assert_eq!(kinds(&intake.on_reply(REQUEST_DONE, at(t, 1))), [""; 0]);
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 2))), [""; 0]);
+        assert_eq!(
+            kinds(&intake.on_stream(&data(SESSION, 2), at(t, 5))),
+            ["sensors+state"]
+        );
+        assert_eq!(kinds(&intake.tick(at(t, 105))), [""; 0]);
+        // Text has gone quiet for over a second, but the stream is all this node needs
+        intake.on_stream(&data(SESSION, 3), at(t, 1400));
+        assert_eq!(kinds(&intake.tick(at(t, 1500))), [""; 0]);
+    }
+
+    #[test]
+    fn when_the_stream_stops_text_heard_since_takes_over_without_a_gap() {
+        let t = Instant::now();
+        let mut intake = intake();
+        intake.on_stream(&data(SESSION, 1), t);
+        intake.on_reply(STATUS_WALKING, at(t, 50));
+        intake.on_reply(REQUEST_DONE, at(t, 50));
+        assert_eq!(kinds(&intake.tick(at(t, 100))), [""; 0]);
+        assert_eq!(
+            kinds(&intake.on_reply(STATE, at(t, 101))),
+            ["->text", "sensors+state"]
+        );
+    }
+
+    #[test]
+    fn when_the_stream_stops_text_from_before_it_is_not_used() {
+        let t = Instant::now();
+        let mut intake = intake();
+        intake.on_reply(STATUS_STOPPED, t);
+        intake.on_reply(REQUEST_DONE, t);
+        intake.on_stream(&data(SESSION, 1), at(t, 100));
+        // The stream said something newer than that text: going back to it would step back
+        // in time, so the state is unknown until the controller answers again. It answered
+        // this node within the last second, so there is no need to ask yet
+        assert_eq!(kinds(&intake.tick(at(t, 201))), ["->unknown", "unknown"]);
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 420))), [""; 0]);
+        assert_eq!(kinds(&intake.on_reply(STATUS_WALKING, at(t, 450))), [""; 0]);
+        assert_eq!(
+            kinds(&intake.on_reply(REQUEST_DONE, at(t, 451))),
+            ["->text", "state"]
+        );
+    }
+
+    #[test]
+    fn the_stream_takes_over_again_the_moment_it_returns() {
+        let t = Instant::now();
+        let mut intake = intake();
+        intake.on_reply(STATUS_WALKING, t);
+        intake.on_reply(REQUEST_DONE, t);
+        assert_eq!(intake.source, Source::Text);
+        assert_eq!(
+            kinds(&intake.on_stream(&data(SESSION, 1), at(t, 10))),
+            ["->stream", "sensors+state"]
+        );
+        assert_eq!(kinds(&intake.on_reply(STATE, at(t, 20))), [""; 0]);
+    }
+
+    #[test]
+    fn a_stream_hovering_at_its_timeout_switches_once_per_crossing_and_never_repeats_a_frame() {
+        let t = Instant::now();
+        let mut intake = intake();
+        let mut switches = 0;
+        let mut published = 0;
+        for round in 0..10u64 {
+            let base = round * 400;
+            // one stream datagram, then 350 ms of text only
+            let mut effects = intake.on_stream(&data(SESSION, round as u32 + 1), at(t, base));
+            effects.extend(intake.on_reply(STATUS_WALKING, at(t, base + 10)));
+            effects.extend(intake.on_reply(REQUEST_DONE, at(t, base + 10)));
+            effects.extend(intake.tick(at(t, base + 301)));
+            effects.extend(intake.on_reply(STATE, at(t, base + 350)));
+            switches += effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Switched { .. }))
+                .count();
+            published += effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Publish { .. }))
+                .count();
+            assert!(!effects.contains(&Effect::Unknown));
+        }
+        // Stream, Text, Stream, Text...: two per round, one frame from each source
+        assert_eq!((switches, published), (20, 20));
+    }
+
+    #[test]
+    fn stream_datagrams_that_are_not_usable_do_not_count_as_the_stream_flowing() {
+        let t = Instant::now();
+        let mut intake = intake();
+        assert_eq!(kinds(&intake.on_stream(&data(0xdead, 1), t)), ["skipped"]);
+        assert_eq!(kinds(&intake.on_stream(&[1, 2, 3], t)), ["malformed"]);
+        assert_eq!(intake.source, Source::Unknown);
+        assert_eq!(kinds(&intake.tick(t)), ["listen"]);
     }
 }

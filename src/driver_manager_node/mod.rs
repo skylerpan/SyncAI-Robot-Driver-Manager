@@ -16,6 +16,7 @@ mod service;
 mod session;
 mod subscriber;
 mod telemetry;
+mod text_reply;
 
 use std::error::Error;
 use std::sync::Arc;
@@ -104,6 +105,12 @@ impl DriverManagerNode {
             velocity_scale.angular_right.get(),
         );
 
+        // The controller answers on the socket commands go out of; telemetry reads those
+        // answers from a second handle to the same socket
+        let replies = command_session
+            .socket
+            .try_clone()
+            .map_err(|e| format!("failed to share the UDP command socket: {e}"))?;
         let (inputs, queue) = channel();
         let command = Arc::new(CommandLink::new(inputs));
         let policy = Arc::new(PolicyMode::default());
@@ -146,6 +153,7 @@ impl DriverManagerNode {
                 command: CommandLink::clone(&command),
                 policy,
                 controller: stream_addr,
+                replies,
                 clock: node.get_clock(),
                 logger: node.logger().clone(),
             },

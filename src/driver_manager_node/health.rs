@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -146,6 +147,8 @@ pub struct Thresholds {
 pub struct SensorHealth {
     telemetry: Mutex<StreamStats>,
     telemetry_from: Mutex<Option<SocketAddr>>,
+    // Set while telemetry comes from the controller's text replies instead of the stream
+    telemetry_from_text: AtomicBool,
     command: Mutex<StreamStats>,
     lidar_cloud: Mutex<StreamStats>,
     lidar_imu: Mutex<StreamStats>,
@@ -172,6 +175,12 @@ impl SensorHealth {
             stats.record_error(now);
         }
         *lock(&self.telemetry_from) = Some(from);
+    }
+
+    /// `true` while the sensor stream is down and the controller's text replies stand in for
+    /// it (20 Hz instead of 200): shown on the telemetry row so it cannot go unnoticed.
+    pub fn set_telemetry_from_text(&self, from_text: bool) {
+        self.telemetry_from_text.store(from_text, Ordering::Relaxed);
     }
 
     pub fn record_command(&self, sent: bool) {
@@ -216,8 +225,13 @@ impl SensorHealth {
                 rate_hz: telemetry.rate_hz,
                 age: telemetry.age,
                 detail: format!(
-                    "from {}, parse warnings {} (total {})",
+                    "from {}{}, parse warnings {} (total {})",
                     from.map_or_else(|| "-".to_owned(), |a| a.to_string()),
+                    if self.telemetry_from_text.load(Ordering::Relaxed) {
+                        " TEXT REPLIES (sensor stream down, 20 Hz)"
+                    } else {
+                        ""
+                    },
                     telemetry.recent_errors,
                     telemetry.total_errors,
                 ),

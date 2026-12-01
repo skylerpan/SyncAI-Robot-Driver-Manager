@@ -28,9 +28,14 @@ impl CommandLink {
         let _ = self.inputs.send(Input::Intent(intent));
     }
 
-    /// The controller's state from the latest stream datagram, or None when there is none.
+    /// The controller's state as last heard from it, or None when it is not known.
     pub fn feedback(&self, state: Option<State>) {
         let _ = self.inputs.send(Input::Feedback(state));
+    }
+
+    /// Asks the commander to make the controller answer this node (see `Input::Listen`).
+    pub fn listen(&self) {
+        let _ = self.inputs.send(Input::Listen);
     }
 }
 

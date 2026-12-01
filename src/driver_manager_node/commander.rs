@@ -64,6 +64,9 @@ pub const CLEAR_DEADLINE: Duration = Duration::from_secs(1);
 pub const BLIND_GAP: Duration = Duration::from_millis(100);
 /// Without the controller's state: how many times a behavior request is sent.
 pub const BLIND_ASKS: u8 = 5;
+/// An empty line to make the controller answer is only sent after this long without sending
+/// anything else.
+pub const LISTEN_QUIET: Duration = Duration::from_secs(1);
 
 const LOG_THROTTLE: Duration = Duration::from_secs(1);
 
@@ -94,9 +97,13 @@ pub enum Intent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     Intent(Intent),
-    /// The controller's state from the latest stream datagram; None when the datagram had no
-    /// state or the stream went quiet
+    /// The controller's state as last heard from it (sensor stream, or its text replies while
+    /// the stream is down); None when it is not known
     Feedback(Option<State>),
+    /// Nothing is heard from the controller: make it answer this node. The controller sends
+    /// its text replies to whoever spoke to it last, and an empty line makes this node that
+    /// without being a command (it changes no velocity, request or stop).
+    Listen,
     /// Time passed
     Tick,
 }
@@ -174,6 +181,8 @@ pub struct Commander {
     feedback: Option<State>,
     /// When the unconfirmed request is due again; None: now
     resend_at: Option<Instant>,
+    /// When the last datagram went out
+    sent_at: Option<Instant>,
 }
 
 impl Commander {
@@ -185,15 +194,40 @@ impl Commander {
             Input::Feedback(state) => self.feedback = state,
             Input::Tick => {}
             Input::Intent(intent) => send = self.accept(intent, policy, now, &mut out),
+            Input::Listen => {
+                out.datagram = self.listen(now);
+                return out;
+            }
         }
-        let asking = self.advance(policy, now, &mut out);
+        out.datagram = self.speak(send, policy, now, &mut out);
+        out
+    }
+
+    /// The datagram this step sends, if any: a new intent, a request that is due again, or
+    /// a one-shot that has not gone out yet.
+    fn speak(&mut self, send: bool, policy: u8, now: Instant, out: &mut Output) -> Option<String> {
+        let asking = self.advance(policy, now, out);
         let due = asking && self.resend_at.is_none_or(|at| now >= at);
         if self.is_silent() || !(send || due || self.once.is_some()) {
-            return out;
+            return None;
         }
-        out.datagram = Some(self.compose());
+        let datagram = self.compose();
         self.sent(due, now);
-        out
+        Some(datagram)
+    }
+
+    /// An empty line, unless this node is talking to the controller anyway: in a sequence,
+    /// a stop or an unlock every datagram is spoken for, and anything sent within the last
+    /// [`LISTEN_QUIET`] already made this node the one the controller answers.
+    fn listen(&mut self, now: Instant) -> Option<String> {
+        let spoke_lately = self
+            .sent_at
+            .is_some_and(|at| now.saturating_duration_since(at) < LISTEN_QUIET);
+        if self.is_busy() || spoke_lately {
+            return None;
+        }
+        self.sent_at = Some(now);
+        Some("\n".into())
     }
 
     fn accept(&mut self, intent: Intent, policy: u8, now: Instant, out: &mut Output) -> bool {
@@ -527,6 +561,7 @@ impl Commander {
     /// Bookkeeping after a datagram went out.
     fn sent(&mut self, due: bool, now: Instant) {
         self.once = None;
+        self.sent_at = Some(now);
         if due {
             self.resend_at = Some(now + TICK);
         }
@@ -1344,6 +1379,150 @@ mod tests {
         assert_eq!(bench.feedback(20, Some(lying)), None);
         // the sequence already sent zero; no late "timed out" zero follows
         assert_eq!(bench.tick(310), None);
+    }
+
+    // --- listening for the controller's text replies ---------------------------------------
+
+    #[test]
+    fn listen_sends_one_empty_line_when_nothing_else_is_being_said() {
+        let mut bench = Bench::new();
+        let out = bench.step(0, Input::Listen);
+        assert_eq!(out.datagram.as_deref(), Some("\n"));
+        assert_eq!(out.warnings, [""; 0]);
+        // asked again too soon: the controller already answers this node
+        assert_eq!(bench.step(500, Input::Listen).datagram, None);
+        assert_eq!(bench.step(999, Input::Listen).datagram, None);
+        assert_eq!(
+            bench.step(1_000, Input::Listen).datagram.as_deref(),
+            Some("\n")
+        );
+    }
+
+    #[test]
+    fn listen_is_not_needed_right_after_any_other_datagram() {
+        let mut bench = Bench::new();
+        bench.intent(0, Intent::Velocity([0.1, 0.0, 0.0]));
+        // the zero that replaces a stale cmd_vel goes out at 300 ms
+        assert_eq!(bench.tick(300), text(""));
+        assert_eq!(bench.step(600, Input::Listen).datagram, None);
+        assert_eq!(bench.step(1_299, Input::Listen).datagram, None);
+        assert_eq!(
+            bench.step(1_300, Input::Listen).datagram.as_deref(),
+            Some("\n")
+        );
+    }
+
+    #[test]
+    fn listen_never_cuts_into_a_sequence_a_stop_or_an_unlock() {
+        // a sequence waiting for the controller, long after its last datagram
+        let mut bench = Bench::knowing(running("rest"));
+        bench.intent(0, Intent::Motion(Motion::Stand));
+        bench.feedback(
+            10,
+            Some(with_request(running("rest"), 7, "stand", Outcome::Pending)),
+        );
+        assert_eq!(bench.step(3_000, Input::Listen).datagram, None);
+        // an emergency stop being repeated
+        let mut bench = Bench::new();
+        bench.intent(0, Intent::Estop);
+        assert_eq!(bench.step(10, Input::Listen).datagram, None);
+        // the silence between a blind reset and resume
+        let mut bench = Bench::new();
+        bench.intent(0, Intent::Unlock);
+        assert_eq!(bench.step(50, Input::Listen).datagram, None);
+        assert_eq!(bench.tick(100), text("resume\n"));
+    }
+
+    #[test]
+    fn listen_changes_nothing_the_commander_remembers() {
+        let mut bench = Bench::new();
+        bench.intent(0, Intent::Velocity([0.4, 0.0, 0.0]));
+        bench.step(100, Input::Listen);
+        // the cmd_vel timeout still runs from the cmd_vel, and still sends its one zero
+        assert_eq!(bench.tick(299), None);
+        assert_eq!(bench.tick(300), text(""));
+    }
+
+    // --- feedback as slow as the text replies can be ---------------------------------------
+
+    /// The controller as the commander sees it through text replies: it takes each datagram
+    /// as one input, lets a locomotion behavior in only from `stand` and only once the
+    /// stand-up has run for 1.5 s.
+    struct SlowController {
+        behavior: &'static str,
+        stood_at: u64,
+        seq: u64,
+        last: Option<(&'static str, Outcome)>,
+    }
+
+    impl SlowController {
+        fn hear(&mut self, datagram: Option<String>, ms: u64) {
+            let Some(datagram) = datagram else { return };
+            let target = match datagram.lines().next() {
+                Some("stand") => "stand",
+                Some("rl_fcn") => "rl_fcn",
+                _ => return,
+            };
+            let stood = self.behavior == "stand" && ms >= self.stood_at + 1500;
+            let outcome = match (target, self.behavior) {
+                ("stand", "rest") => {
+                    self.stood_at = ms;
+                    Outcome::Done
+                }
+                ("rl_fcn", "stand") if !stood => Outcome::Refused,
+                ("rl_fcn", "rest") => Outcome::Refused,
+                _ => Outcome::Done,
+            };
+            if outcome == Outcome::Done {
+                self.behavior = target;
+            }
+            self.seq += 1;
+            self.last = Some((target, outcome));
+        }
+
+        fn state(&self) -> State {
+            match self.last {
+                Some((target, outcome)) => {
+                    with_request(running(self.behavior), self.seq, target, outcome)
+                }
+                None => running(self.behavior),
+            }
+        }
+    }
+
+    #[test]
+    fn standing_up_still_ends_in_walking_when_feedback_only_comes_once_a_second() {
+        // The worst the text replies do: every reply sent on a change is lost, only the
+        // once-a-second repeat arrives
+        let mut controller = SlowController {
+            behavior: "rest",
+            stood_at: 0,
+            seq: 0,
+            last: None,
+        };
+        let mut bench = Bench::knowing(controller.state());
+        let mut walking_at = None;
+        let mut sent_after = 0;
+        for ms in (0..PLAN_DEADLINE.as_millis() as u64).step_by(TICK.as_millis() as usize) {
+            let datagram = match ms {
+                0 => bench.intent(0, Intent::Motion(Motion::Stand)),
+                _ => bench.tick(ms),
+            };
+            sent_after += usize::from(walking_at.is_some() && datagram.is_some());
+            controller.hear(datagram, ms);
+            if ms > 0 && ms % 1000 == 0 {
+                let datagram = bench.feedback(ms, Some(controller.state()));
+                controller.hear(datagram, ms);
+            }
+            if controller.behavior == "rl_fcn" && walking_at.is_none() {
+                walking_at = Some(ms);
+            }
+        }
+        // stand-up 1.5 s, then the next ask after the feedback that shows the refusal
+        assert!(walking_at.is_some_and(|ms| ms <= 3000), "{walking_at:?}");
+        // once the feedback shows it walking, the commander stops asking
+        assert!(sent_after <= 20, "{sent_after} datagrams after walking");
+        assert_eq!(bench.tick(PLAN_DEADLINE.as_millis() as u64), None);
     }
 
     // --- the thread, against a fake controller -------------------------------------------

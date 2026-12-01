@@ -620,29 +620,36 @@ impl TelemetryLoop {
     }
 
     /// The source changed: the battery reading of the old one is not carried over, the
-    /// monitor's table shows the new one, and the log says what happened (at most once a
-    /// second, so a stream hovering at its timeout cannot flood it).
+    /// monitor's table shows the new one, and the log says what happened. Each destination
+    /// has its own line, logged at most once a second: a stream hovering at its timeout
+    /// cannot flood the log, and the line for where it ended up is not swallowed by the one
+    /// for where it passed through.
     fn switched(&mut self, from: Source, to: Source) {
         self.battery = None;
         self.context
             .health
             .set_telemetry_from_text(to == Source::Text);
-        let meaning = match to {
-            Source::Stream => "the sensor stream is flowing: all topics at the stream's rate",
-            Source::Text => {
-                "the sensor stream is down, using the controller's text replies: imu, \
-                 motor_states and mode drop to 20 Hz. Check ROBOTDOG_SENSOR_STREAM_TARGET on \
-                 the controller if this is not intended"
-            }
-            Source::Unknown => {
-                "nothing is heard from the controller: nothing is published and requests \
-                 that need its state are not sent"
-            }
-        };
-        log_warn!(
-            self.context.logger.throttle(LOG_THROTTLE),
-            "[Telemetry] Controller data source {from:?} -> {to:?}: {meaning}"
-        );
+        let logger = &self.context.logger;
+        match to {
+            Source::Stream => log_info!(
+                logger.throttle(LOG_THROTTLE),
+                "[Telemetry] Controller data source {from:?} -> Stream: the sensor stream is \
+                 flowing, all topics at the stream's rate"
+            ),
+            Source::Text => log_warn!(
+                logger.throttle(LOG_THROTTLE),
+                "[Telemetry] Controller data source {from:?} -> Text: the sensor stream is \
+                 down, using the controller's text replies: imu, motor_states and mode drop \
+                 to 20 Hz. Check ROBOTDOG_SENSOR_STREAM_TARGET on the controller if this is \
+                 not intended"
+            ),
+            Source::Unknown => log_warn!(
+                logger.throttle(LOG_THROTTLE),
+                "[Telemetry] Controller data source {from:?} -> Unknown: nothing is heard \
+                 from the controller, nothing is published and requests that need its state \
+                 are not sent"
+            ),
+        }
     }
 
     /// Publishes the sensor values one frame carries. A part the frame does not carry is not

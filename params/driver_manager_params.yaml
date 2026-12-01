@@ -8,13 +8,20 @@
 # only ever passed to this one node (see launch/driver_manager.launch.py).
 /**:
   ros__parameters:
-    # --- UDP session with the robot controller ---
-    # Local interface/port the node binds to receive telemetry datagrams.
+    # --- UDP session with the robot controller (SyncAI-Device-MotorControl) ---
+    # Local interface/port the node binds to receive the controller's sensor
+    # stream. The controller must be started with
+    # ROBOTDOG_SENSOR_STREAM_TARGET=<telemetry_recv_ip>:<telemetry_recv_port>.
     telemetry_recv_ip: "192.168.1.103"
-    telemetry_recv_port: 50010
-    # Remote controller endpoint that outbound command datagrams are sent to.
+    telemetry_recv_port: 40041
+    # Remote controller endpoint that outbound command datagrams are sent to
+    # (its text operator port).
     command_target_ip: "192.168.1.120"
-    command_target_port: 50051
+    command_target_port: 40020
+    # The controller's sensor stream port on the same host. This node sends it a
+    # handshake once a second; the stream only flows while it does. 40040 is
+    # also the code default, so this line may be left out.
+    stream_handshake_port: 40040
 
     # --- Sensor monitor (the status table on stdout) ---
     # The node prints one table of telemetry / command / lidar / camera every

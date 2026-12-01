@@ -44,25 +44,29 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 
 ## Real-robot safety (important)
 
-- This machine is connected to the real robot: the controller is at `192.168.1.120:50051`, and
-  telemetry is sent to `192.168.1.103:50010`. Other containers such as `robot01` are running ROS
+- This machine is connected to the real robot: the controller is at `192.168.1.120:40020` (commands) and `:40040` (stream handshake), and
+  its sensor stream is sent to `192.168.1.103:40041`. Other containers such as `robot01` are running ROS
   next to it (domain 1).
 - When testing, **never send commands to `192.168.1.120`** (cmd_vel / set_motion_key make the robot
   move). Use loopback: `-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1`, change
   the ports, and `export ROS_DOMAIN_ID=77` (not 1 or 2).
-- Only *listening* on 50010 to check whether the controller is sending telemetry is safe, but only
-  one program can bind it at a time.
+- The controller only streams while it gets this node's handshake (a UDP datagram to its port
+  40040, once a second). A handshake moves nothing, but it is still a datagram to the controller:
+  do not start the node against `192.168.1.120` just to look at the stream unless that is intended.
 
 ## Architecture (`src/driver_manager_node/`)
 
 | File | Responsibility |
 | --- | --- |
 | `mod.rs` | Wiring: parameters → two UDP sockets → workers / services / telemetry thread |
-| `protocol.rs` | **Pure functions** for packet <-> struct; no sockets / Node / ROS message types; its unit tests live here |
+| `protocol.rs` | **Pure functions**: command lines out, stream values -> message values in; no sockets / Node / ROS message types; its unit tests live here |
+| `sensor_stream.rs` | The sensor stream's wire format. **A byte-for-byte copy** of `crates/protocols/sensor_stream/src/lib.rs` in SyncAI-Device-MotorControl: never edit it here, change it there and copy it again (it keeps that repo's formatting, hence `#[rustfmt::skip]`) |
+| `commander.rs` | The only thing that sends to the controller: a pure state machine (`Commander`) on its own `std::thread`, fed intents and the controller's state through one queue. Read its header before touching anything that sends |
+| `background.rs` | `BackgroundThread`: stops and joins when dropped |
 | `parameters.rs` | Velocity gains (`MandatoryParameter`, >= 0), UDP addresses (`ReadOnlyParameter`) |
 | `session.rs` | UDP sockets (telemetry `listen`, command `connect`) |
-| `command.rs` | `CommandLink` (sends ASCII commands), `SafetyLock` (no automatic trigger yet; `set_safety_lock` engages / releases it, and its release also sends the controller `RESET_SAFETY`) |
-| `telemetry.rs` | `std::thread` that receives packets, parses them and publishes ROS messages |
+| `command.rs` | `CommandLink` (queues intents for the commander), `PolicyMode` (the last `set_policy_mode` value), `SafetyLock` (no automatic trigger yet; `set_safety_lock` engages / releases it, and its release also asks the commander to clear the controller's stop) |
+| `telemetry.rs` | `std::thread` that receives the sensor stream, sends the handshake once a second, publishes ROS messages and hands the controller's state to the commander |
 | `health.rs` | **Pure** sensor bookkeeping (`SensorHealth`: rates, statuses, the stdout table); unit tested |
 | `monitor.rs` | Lidar / camera subscriptions (counted only) and the `monitor` thread that prints the table |
 | `publishers.rs` / `subscriber.rs` / `service.rs` | ROS interfaces |

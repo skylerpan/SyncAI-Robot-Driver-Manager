@@ -115,11 +115,12 @@ cargo test --target-dir /workspace/build/.clippy
 │       ├── parameters.rs   # velocity gains (dynamically settable), UDP addresses (read-only)
 │       ├── protocol.rs     # pure: command lines out, stream values -> message values in
 │       ├── sensor_stream.rs # the stream's wire format: a verbatim copy from the controller repo, never edited here
+│       ├── text_reply.rs   # pure: the controller's text replies, parsed (used while the stream is down)
 │       ├── session.rs      # UDP sockets
 │       ├── command.rs      # the queue to the commander, the remembered policy, safety lock
 │       ├── commander.rs    # the only sender: state machine that turns intents into datagrams
 │       ├── background.rs   # a thread that stops and joins when its handle drops
-│       ├── telemetry.rs    # receive the sensor stream, handshake, publish ROS messages
+│       ├── telemetry.rs    # receive the sensor stream (or, without it, the text replies), handshake, publish ROS messages
 │       ├── health.rs       # pure sensor bookkeeping: rates, statuses, the stdout table
 │       ├── monitor.rs      # lidar / camera subscriptions + the status-table thread
 │       ├── publishers.rs   # imu / motor_states (+ _low_rate) / battery_state / mode / safety_locked
@@ -199,7 +200,7 @@ glance:
 
 | Row | Source | Statuses |
 | --- | --- | --- |
-| `telemetry` | datagrams on the telemetry socket | `NO DATA` (never), `OK`, `STALE` (none for `monitor_telemetry_timeout`) |
+| `telemetry` | datagrams on the telemetry socket, or the controller's text replies while the stream is down (the detail then says `TEXT REPLIES (sensor stream down, 20 Hz)`) | `NO DATA` (never), `OK`, `STALE` (none for `monitor_telemetry_timeout`) |
 | `command` | sends on the command socket | `IDLE` (nothing sent for `monitor_command_idle`: normal while nobody drives), `OK`, `ERROR` (a send failed within the last 2 s, e.g. ICMP port unreachable). UDP has no ack, so the controller can never be shown as down from this side |
 | `lidar` | `livox/lidar` and `livox/imu` | the worse of the two (they arrive on different UDP ports from the MID360): `NO DATA`, `OK`, `STALE` (`monitor_lidar_timeout`) |
 | `camera` | `image_raw/compressed` from `syncai_camera_feeder` | `NO DATA`, `OK`, `STALE` (`monitor_camera_timeout`) |
@@ -273,9 +274,40 @@ The node talks to SyncAI-Device-MotorControl. Navigation-facing behaviour is mea
 was with `g2_deploy_rs`; the differences the node cannot hide are listed here.
 
 **Starting it.** On the controller, besides its usual settings:
-`ROBOTDOG_SENSOR_STREAM_TARGET=<this node's telemetry_recv_ip>:<telemetry_recv_port>`. Without
-it the controller sends no stream and this node publishes nothing. The node sends a handshake to
-`stream_handshake_port` once a second; the controller stops the stream 10 s after the last one.
+`ROBOTDOG_SENSOR_STREAM_TARGET=<this node's telemetry_recv_ip>:<telemetry_recv_port>`. The node
+sends a handshake to `stream_handshake_port` once a second; the controller stops the stream 10 s
+after the last one. Without that setting (or with a controller too old to have the stream) the
+node falls back to the controller's text replies, described next.
+
+**Two sources for the controller's state.** The node always knows which one it is using, logs
+every change (`[Telemetry] Controller data source Stream -> Text: ...`, at most once a second)
+and shows it in the monitor's table.
+
+| | Sensor stream | Text replies | Neither |
+|---|---|---|---|
+| Used when | a stream datagram arrived within 100 ms | no stream, and the controller's status and request lines both arrived within 2.5 s and after the last stream datagram | otherwise |
+| `imu`, `motor_states`, `mode` | 200 Hz | 20 Hz | not published |
+| `motor_states_low_rate` / `battery_state` | 20 Hz / 10 Hz | 20 Hz / 10 Hz | not published |
+| Stand → walk, key 1, policy change, unlock by reason | work | work | not attempted (WARN); estop and cmd_vel still go out |
+| Motor driver temperature, fault detail, per-pack battery values | in the stream | not in the text line (this node publishes none of them anyway) | |
+
+The text replies are the controller's ordinary operator protocol: it answers whoever sent it a
+datagram last. This node becomes that sender whenever it sends a command; when it has nothing to
+send and hears no reply for a second, it sends one empty line (a datagram of a single newline),
+which the controller counts as "someone spoke" but not as an input: it changes no velocity, no
+request and no stop. **If the controller's web operator is running at the same time while the
+stream is down**, the two take the replies from each other (the web operator sends the same
+empty line once a second even with no page open). Measured on loopback against the controller's
+fake backend, 2026-12-01:
+
+| | `imu` | `mode` | State unknown |
+|---|---|---|---|
+| this node alone | 19 Hz | 21 Hz | never |
+| web operator running, nobody driving | 14 Hz | 11 Hz | never; key 0 still ends in walking |
+| web operator sending 10 commands a second | under 1 Hz | 3.5 Hz | twice in 40 s, a fraction of a second to a few seconds each; sequences are slow |
+
+So driving from the web page and from ROS at once is not supported without the stream. With the
+stream up neither affects the other. Timestamps (`header.stamp`) are the time of receipt in both cases.
 
 **What is different.**
 
@@ -306,9 +338,10 @@ it the controller sends no stream and this node publishes nothing. The node send
 * cmd_vel is held at zero during those sequences, during an emergency stop and while a stop is
   being cleared.
 * `mode`'s policy number is the last `set_policy_mode` value (0 until one is set).
-* When the stream is quiet or carries no state this node understands, `mode` reports motion 8,
-  nothing that depends on the state is attempted (a WARN says so), and an emergency stop and
-  cmd_vel still go out.
+* When the data carries no state this node understands, `mode` reports motion 8; when neither
+  the stream nor the text replies are heard, nothing is published. In both cases nothing that
+  depends on the state is attempted (a WARN says so), and an emergency stop and cmd_vel still
+  go out.
 
 **Expected in the controller's log.** While the robot stands up (about 3 s) this node asks for
 the locomotion behavior every 250 ms and the controller refuses each time, logging one WARN
@@ -322,6 +355,10 @@ protocol had no source check either.
 
 **While this node sends cmd_vel**, the controller's web operator page updates about once a
 second instead of 20 times: the controller answers whoever spoke last.
+
+**The text replies are only read from the controller's address.** The command socket is
+connected to `command_target_ip:command_target_port`, so the kernel delivers nothing from
+anywhere else to it.
 
 **The wire format** of the stream is `src/driver_manager_node/sensor_stream.rs`, a byte-for-byte
 copy of `crates/protocols/sensor_stream/src/lib.rs` in the controller repo. Change it there and

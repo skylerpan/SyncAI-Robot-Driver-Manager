@@ -1408,4 +1408,181 @@ mod tests {
         assert_eq!(intake.source, Source::Unknown);
         assert_eq!(kinds(&intake.tick(t)), ["listen"]);
     }
+
+    // ---- by hand, against a live controller ----
+
+    fn close(a: Value, b: Value, tolerance: f32) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a.get() - b.get()).abs() <= tolerance,
+            _ => false,
+        }
+    }
+
+    /// Every way the frame made from a text values line differs from the stream's frame of
+    /// the same controller tick. The tolerances are half a unit of the last digit the text
+    /// line prints, plus f32 noise.
+    fn differences(text: &Frame, stream: &Frame) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut check = |what: &str, same: bool| {
+            if !same {
+                found.push(what.to_string());
+            }
+        };
+        let all = |a: &[Value], b: &[Value], tolerance: f32| {
+            a.iter().zip(b).all(|(a, b)| close(*a, *b, tolerance))
+        };
+        let (Some(a), Some(b)) = (&text.imu, &stream.imu) else {
+            return vec!["imu missing".into()];
+        };
+        check("imu health", a.health == b.health);
+        check("rpy", all(&a.rpy, &b.rpy, 6e-5));
+        check("omega", all(&a.omega, &b.omega, 6e-5));
+        check("acc", all(&a.acc, &b.acc, 6e-4));
+        let (Some(a), Some(b)) = (&text.joints, &stream.joints) else {
+            return vec!["joints missing".into()];
+        };
+        check("joints health", a.health == b.health);
+        check("joint count", a.count == b.count);
+        check("q", all(&a.position, &b.position, 6e-5));
+        check("dq", all(&a.velocity, &b.velocity, 6e-5));
+        check("tau", all(&a.torque, &b.torque, 6e-3));
+        let (Some(a), Some(b)) = (&text.temps, &stream.temps) else {
+            return vec!["temps missing".into()];
+        };
+        check("motor temperature", all(&a.motor, &b.motor, 0.06));
+        let (Some(a), Some(b)) = (&text.faults, &stream.faults) else {
+            return vec!["faults missing".into()];
+        };
+        let causes = |faults: &JointFaults| {
+            let reported = faults.entries.iter().take(usize::from(faults.count));
+            reported.map(|f| (f.joint, f.cause)).collect::<Vec<_>>()
+        };
+        check("faults", causes(a) == causes(b));
+        let (Some(a), Some(b)) = (&text.battery, &stream.battery) else {
+            return vec!["battery missing".into()];
+        };
+        check("battery health", a.health == b.health);
+        check(
+            "battery voltage",
+            close(a.system.voltage, b.system.voltage, 6e-3),
+        );
+        check(
+            "battery current",
+            close(a.system.current, b.system.current, 6e-3),
+        );
+        check("battery soc", close(a.system.soc, b.system.soc, 0.06));
+        check(
+            "battery temperature",
+            close(a.system.max_temp, b.system.max_temp, 0.06),
+        );
+        check(
+            "readings",
+            protocol::imu_reading(text.imu.as_ref().unwrap()).is_some()
+                == protocol::imu_reading(stream.imu.as_ref().unwrap()).is_some(),
+        );
+        found
+    }
+
+    /// Asks a running controller for both its sensor stream and its text replies, and checks
+    /// that a text values line gives the same frame as the stream datagram of the same
+    /// controller tick, while the robot stands up and lies down again.
+    ///
+    /// DM_LIVE_COMMAND=127.0.0.1:41020 DM_LIVE_HANDSHAKE=127.0.0.1:41040 \
+    /// DM_LIVE_LISTEN=127.0.0.1:41041 cargo test live_ -- --ignored --nocapture
+    /// with the controller started with ROBOTDOG_SENSOR_STREAM_TARGET set to DM_LIVE_LISTEN.
+    /// It sends `stand` and `rest`: only ever point it at a simulated controller.
+    #[test]
+    #[ignore = "needs a live simulated controller; see the comment"]
+    fn live_text_and_stream_agree_at_the_same_controller_tick() {
+        use std::collections::BTreeMap;
+        let address = |name: &str| -> SocketAddr { std::env::var(name).unwrap().parse().unwrap() };
+        let stream = UdpSocket::bind(address("DM_LIVE_LISTEN")).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let text = UdpSocket::bind("127.0.0.1:0").unwrap();
+        text.connect(address("DM_LIVE_COMMAND")).unwrap();
+        text.set_nonblocking(true).unwrap();
+        let handshake = address("DM_LIVE_HANDSHAKE");
+
+        let mut link = Link::new(1);
+        let mut view = TextView::default();
+        let mut frames = BTreeMap::new();
+        let mut lines = Vec::new();
+        let mut buf = [0u8; 2048];
+        let start = Instant::now();
+        let mut script = vec![(ms(7000), "rest\n"), (ms(2000), "stand\n")];
+        let mut spoke: Option<Instant> = None;
+        while start.elapsed() < ms(10_000) {
+            if spoke.is_none_or(|at| at.elapsed() > ms(500)) {
+                stream.send_to(&link.hello(), handshake).unwrap();
+                text.send(b"\n").unwrap();
+                spoke = Some(Instant::now());
+            }
+            if script.last().is_some_and(|(at, _)| start.elapsed() > *at) {
+                text.send(script.pop().unwrap().1.as_bytes()).unwrap();
+            }
+            while let Ok((n, _)) = stream.recv_from(&mut buf) {
+                if let Received::Frame { frame, .. } = link.receive(&buf[..n]) {
+                    frames.insert(frame.seq, *frame);
+                }
+            }
+            while let Ok(n) = text.recv(&mut buf) {
+                let line = std::str::from_utf8(&buf[..n]).unwrap();
+                let reply = text_reply::parse(line);
+                let values = matches!(reply, Reply::State(_));
+                let frame = view.absorb(reply, Instant::now());
+                if let (true, Some(frame)) = (values, frame) {
+                    let seq = line.split(" seq=").nth(1).unwrap();
+                    let seq: u64 = seq.split(' ').next().unwrap().parse().unwrap();
+                    lines.push((seq, frame));
+                }
+            }
+            std::thread::sleep(ms(1));
+        }
+
+        let (mut matched, mut moved, mut states) = (0, 0, 0);
+        let mut wrong = Vec::new();
+        let mut before: Option<Frame> = None;
+        for (seq, from_text) in &lines {
+            let Some(from_stream) = frames.get(seq) else {
+                continue;
+            };
+            matched += 1;
+            let found = differences(from_text, from_stream);
+            if !found.is_empty() {
+                wrong.push(format!("tick {seq}: {found:?}"));
+            }
+            let pose = |frame: &Frame| frame.joints.as_ref().map(|j| j.position);
+            moved += usize::from(
+                before
+                    .as_ref()
+                    .is_some_and(|b| pose(b) != pose(from_stream)),
+            );
+            before = Some(*from_stream);
+            // The state is compared where the stream shows it steady: a status line and a
+            // stream datagram of the tick it changes in may be one round apart
+            let mut around = frames.range(seq.saturating_sub(100)..=seq + 100);
+            if around.all(|(_, frame)| frame.state == from_stream.state) {
+                states += 1;
+                if from_text.state != from_stream.state {
+                    wrong.push(format!(
+                        "tick {seq}: state {:?} != {:?}",
+                        from_text.state, from_stream.state
+                    ));
+                }
+            }
+        }
+        eprintln!(
+            "{} values lines, {} stream datagrams, {matched} at the same tick ({moved} with \
+             the joints moved since the one before), state compared on {states}; {} differ",
+            lines.len(),
+            frames.len(),
+            wrong.len()
+        );
+        assert!(
+            matched >= 100 && moved >= 20 && states >= 50,
+            "too little to compare"
+        );
+        assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(10)]);
+    }
 }

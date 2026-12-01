@@ -251,6 +251,8 @@ impl Commander {
         self.estop_until = None;
         self.plan = None;
         self.resend_at = None;
+        // Whatever cmd_vel came before the unlock is not what the robot should do after it
+        self.velocity = None;
         let Some(state) = &self.feedback else {
             out.warnings.push(
                 "controller state unknown: sending reset, then resume, without knowing why it \
@@ -1288,6 +1290,16 @@ mod tests {
         bench.intent(0, Intent::Velocity([0.5, 0.0, 0.0]));
         assert_eq!(bench.intent(10, Intent::Unlock), text("resume\n"));
         assert_eq!(bench.tick(60), text("resume\n"));
+    }
+
+    #[test]
+    fn a_cmd_vel_from_just_before_a_blind_unlock_is_not_sent_with_its_resume() {
+        let mut bench = Bench::new();
+        bench.intent(0, Intent::Velocity([0.5, 0.0, 0.0]));
+        assert_eq!(bench.intent(10, Intent::Unlock), text("reset\n"));
+        // the gap ends 200 ms before that cmd_vel would have timed out by itself
+        assert_eq!(bench.tick(110), text("resume\n"));
+        assert_eq!(bench.tick(310), None);
     }
 
     #[test]

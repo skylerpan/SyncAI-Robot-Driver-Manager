@@ -310,6 +310,16 @@ it the controller sends no stream and this node publishes nothing. The node send
   nothing that depends on the state is attempted (a WARN says so), and an emergency stop and
   cmd_vel still go out.
 
+**Expected in the controller's log.** While the robot stands up (about 3 s) this node asks for
+the locomotion behavior every 250 ms and the controller refuses each time, logging one WARN
+("切換請求：拒絕 … 等它跑完再切") per ask: about 12 lines per stand-up. That is the sequence
+working, not a fault.
+
+**The telemetry port trusts the local network.** Datagrams are not checked against the
+controller's address; a data datagram is used only if it carries the session the controller
+confirmed in a handshake reply (a 64-bit number) and is newer than the last one. The old ASCII
+protocol had no source check either.
+
 **While this node sends cmd_vel**, the controller's web operator page updates about once a
 second instead of 20 times: the controller answers whoever spoke last.
 

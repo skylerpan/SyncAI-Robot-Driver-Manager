@@ -981,5 +981,89 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 
 [[patch.unused]]
-name = "syncai_driver_manager"
-version = "0.1.0"
+name = "action_msgs"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "actionlib_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "builtin_interfaces"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "composition_interfaces"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "diagnostic_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "geometry_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "lifecycle_msgs"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "nav_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "rcl_interfaces"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "rmw_dds_common"
+version = "1.6.0"
+
+[[patch.unused]]
+name = "rosbag2_interfaces"
+version = "0.15.16"
+
+[[patch.unused]]
+name = "rosgraph_msgs"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "sensor_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "shape_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "statistics_msgs"
+version = "1.2.2"
+
+[[patch.unused]]
+name = "std_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "std_srvs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "stereo_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "tf2_msgs"
+version = "0.25.20"
+
+[[patch.unused]]
+name = "trajectory_msgs"
+version = "4.9.1"
+
+[[patch.unused]]
+name = "unique_identifier_msgs"
+version = "2.2.1"
+
+[[patch.unused]]
+name = "visualization_msgs"
+version = "4.9.1"

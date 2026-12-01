@@ -1,48 +1,52 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, PoisonError};
 
 use rclrs::*;
 use ros_env::std_msgs::msg::Bool;
 
-use super::health::SensorHealth;
-use super::protocol;
-use super::session::UdpSession;
+use super::commander::{Input, Intent, Motion};
+use super::sensor_stream::State;
 
-const LOG_THROTTLE: Duration = Duration::from_secs(1);
-
-/// Sends ASCII commands to the gait controller.
+/// Hands intents, and the controller's state, to the commander thread, which is the only
+/// thing that sends to the controller (see `commander.rs`).
 ///
-/// UDP has no acknowledgement: a successful `send` only means the datagram reached the kernel,
-/// not that the controller received it. A dropped command is simply lost: nothing retries it
-/// and nothing notices. Every send, and every local failure, is counted in `health` for the
-/// monitor's command row.
+/// Nothing here waits for the controller: an intent is queued and the caller goes on. UDP has
+/// no acknowledgement either; whether the controller took a request shows up in its state.
+#[derive(Clone)]
 pub struct CommandLink {
-    session: UdpSession,
-    health: Arc<SensorHealth>,
-    logger: Logger,
+    inputs: Sender<Input>,
 }
 
 impl CommandLink {
-    pub fn new(session: UdpSession, health: Arc<SensorHealth>, logger: Logger) -> Self {
-        Self {
-            session,
-            health,
-            logger,
-        }
+    pub fn new(inputs: Sender<Input>) -> Self {
+        Self { inputs }
     }
 
-    pub fn send(&self, command: &str) {
-        let result = self.session.socket.send(command.as_bytes());
-        self.health.record_command(result.is_ok());
-        if let Err(e) = result {
-            log_warn!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[Command] send {:?} to {:?} failed: {e}",
-                command.trim_end(),
-                self.session.peer_addr,
-            );
-        }
+    pub fn intend(&self, intent: Intent) {
+        // The receiver only goes away when the node shuts down
+        let _ = self.inputs.send(Input::Intent(intent));
+    }
+
+    /// The controller's state from the latest stream datagram, or None when there is none.
+    pub fn feedback(&self, state: Option<State>) {
+        let _ = self.inputs.send(Input::Feedback(state));
+    }
+}
+
+/// The last `set_policy_mode` value. Written by the services worker only; the commander reads
+/// it to pick the locomotion behavior and telemetry reports it in `mode`, as the old
+/// controller reported the policy it was told (0 until told otherwise).
+#[derive(Default)]
+pub struct PolicyMode(AtomicU8);
+
+impl PolicyMode {
+    pub fn set(&self, mode: u8) {
+        self.0.store(mode, Ordering::Release);
+    }
+
+    pub fn get(&self) -> u8 {
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -107,7 +111,7 @@ impl SafetyLock {
         was_engaged
     }
 
-    /// Engages the lock and lies the robot down (MODE X). The swap is an atomic check-and-set,
+    /// Engages the lock and lies the robot down. The swap is an atomic check-and-set,
     /// so concurrent triggers act exactly once.
     /// Safe to call from the telemetry thread.
     // TODO: wire up the triggers. JOINT_TEMP thresholds from the reference implementation:
@@ -119,11 +123,8 @@ impl SafetyLock {
     pub fn trigger(&self, reason: &str, command: &CommandLink, logger: &Logger) {
         if !self.engaged.swap(true, Ordering::AcqRel) {
             log_error!(logger, "[Safety] !!! SAFETY TRIGGERED: {reason} !!!");
-            log_error!(
-                logger,
-                "[Safety] Executing LieDown [MODE X] and blocking control"
-            );
-            command.send(protocol::LIE_DOWN_COMMAND);
+            log_error!(logger, "[Safety] Executing LieDown and blocking control");
+            command.intend(Intent::Motion(Motion::LieDown));
             self.publish_state();
         }
     }

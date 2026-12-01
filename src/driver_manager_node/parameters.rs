@@ -70,6 +70,7 @@ pub struct UdpConfig {
     pub telemetry_recv_port: ReadOnlyParameter<i64>,
     pub command_target_ip: ReadOnlyParameter<Arc<str>>,
     pub command_target_port: ReadOnlyParameter<i64>,
+    pub stream_handshake_port: ReadOnlyParameter<i64>,
 }
 
 impl UdpConfig {
@@ -100,8 +101,8 @@ impl UdpConfig {
             )?,
             telemetry_recv_port: port(
                 "telemetry_recv_port",
-                50012,
-                "local port to receive telemetry on",
+                40041,
+                "local port to receive the controller's sensor stream on",
             )?,
             command_target_ip: ip(
                 "command_target_ip",
@@ -110,8 +111,13 @@ impl UdpConfig {
             )?,
             command_target_port: port(
                 "command_target_port",
-                50051,
+                40020,
                 "controller port to send command to",
+            )?,
+            stream_handshake_port: port(
+                "stream_handshake_port",
+                40040,
+                "controller port that answers the sensor stream handshake",
             )?,
         })
     }
@@ -121,6 +127,15 @@ impl UdpConfig {
             "telemetry_recv",
             &self.telemetry_recv_ip.get(),
             self.telemetry_recv_port.get(),
+        )
+    }
+
+    /// The controller's stream port: the same host the commands go to.
+    pub fn stream_addr(&self) -> Result<SocketAddr, Box<dyn Error>> {
+        socket_addr(
+            "stream_handshake",
+            &self.command_target_ip.get(),
+            self.stream_handshake_port.get(),
         )
     }
 

@@ -10,6 +10,8 @@ path = "src/main.rs"
 [dependencies]
 rclrs="0.8"
 ros-env="0.2"
+# Only to shrink the telemetry socket's receive buffer (std has no setter for it)
+socket2="0.5"
 
 # Install launch/ and params/ into share/syncai_driver_manager/ so the launch file finds them
 [package.metadata.ros]

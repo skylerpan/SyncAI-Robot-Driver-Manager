@@ -1,13 +1,14 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rclrs::*;
 use ros_env::livox_ros_driver2::msg::CustomMsg;
 use ros_env::sensor_msgs::msg::{CompressedImage, Imu};
 
+use super::background::BackgroundThread;
 use super::command::SafetyLock;
 use super::health::{self, SensorHealth, Status, Thresholds};
 
@@ -61,8 +62,7 @@ impl SensorSubscriptions {
 /// Handle to the thread that prints the status table and logs transitions; dropping it stops
 /// and joins the thread.
 pub struct MonitorWorker {
-    running: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    _thread: BackgroundThread,
 }
 
 impl MonitorWorker {
@@ -73,32 +73,16 @@ impl MonitorWorker {
         report_period: Duration,
         logger: Logger,
     ) -> io::Result<Self> {
-        let running = Arc::new(AtomicBool::new(true));
-        let handle = thread::Builder::new().name("monitor".into()).spawn({
-            let running = Arc::clone(&running);
-            let monitor = MonitorLoop {
-                health,
-                safety,
-                thresholds,
-                report_period,
-                logger,
-            };
-            move || monitor.run(&running)
-        })?;
-
+        let monitor = MonitorLoop {
+            health,
+            safety,
+            thresholds,
+            report_period,
+            logger,
+        };
         Ok(Self {
-            running,
-            handle: Some(handle),
+            _thread: BackgroundThread::spawn("monitor", move |running| monitor.run(running))?,
         })
-    }
-}
-
-impl Drop for MonitorWorker {
-    fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 

@@ -497,6 +497,7 @@ pub struct Frame {
 }
 
 /// A hello, decoded.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     /// Sender's major version (may differ from ours).

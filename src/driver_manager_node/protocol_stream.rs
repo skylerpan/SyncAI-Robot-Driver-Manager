@@ -1,10 +1,15 @@
-//! Sensor stream wire format: a one-way binary UDP stream (header + TLVs)
-//! from the motor controller to its consumer, plus a handshake.
+//! The motor controller's sensor stream: a one-way binary UDP stream (header + TLVs) from the
+//! controller to its consumer, plus a handshake. This is the consumer's side of it.
 //!
-//! This file IS the protocol definition. It is pure (no sockets, no clock,
-//! no allocation outside tests, no dependencies) and is copied byte for byte
-//! into the consumer (`syncai_driver_manager`), so it sticks to Rust 1.85
-//! syntax. Both copies carry the same fixed byte vectors in their tests.
+//! The contract between the two programs is the bytes on the wire as written below (layout,
+//! version numbers, evolution rules), not shared source: the controller has its own
+//! implementation in its own repo, and neither side needs to see the other's code. What keeps
+//! them in step is the fixed byte vectors in this file's tests (`*_vector`): the controller's
+//! tests pin its encoder to the same literal bytes, and these pin the decoder to them. Whoever
+//! changes the format bumps the version, changes the vectors, and hands the new bytes over.
+//!
+//! Pure: no sockets, no clock, no allocation outside tests, no dependencies. The controller's
+//! half (encoding frames, answering hellos) is here for tests only, to play the controller.
 //!
 //! # Glossary
 //!
@@ -116,6 +121,7 @@ pub const VERSION_MINOR: u8 = 0;
 /// Largest datagram ever sent (fits one Ethernet frame unfragmented).
 pub const MAX_DATAGRAM: usize = 1472;
 /// Size of the data header.
+#[cfg(test)]
 pub const HEADER_LEN: usize = 38;
 /// Exact size of a hello; also the upper bound of its reply.
 pub const HELLO_LEN: usize = 64;
@@ -149,11 +155,6 @@ macro_rules! code_enum {
         }
 
         impl $name {
-            /// The code on the wire.
-            pub fn code(self) -> u8 {
-                self as u8
-            }
-
             /// `None` for a code this version does not know.
             pub fn from_code(code: u8) -> Option<Self> {
                 match code {
@@ -162,6 +163,18 @@ macro_rules! code_enum {
                 }
             }
         }
+    };
+}
+
+/// Gives each listed enum its `code`: the byte it is on the wire.
+macro_rules! wire_code {
+    ($($name:ident),+) => {
+        $(impl $name {
+            /// The code on the wire.
+            pub fn code(self) -> u8 {
+                self as u8
+            }
+        })+
     };
 }
 
@@ -248,6 +261,12 @@ code_enum! {
         Superseded = 5,
     }
 }
+
+wire_code!(Kind, Stop, Outcome);
+// This node only reads these two; writing them is the controller's job, which only the tests
+// play here.
+#[cfg(test)]
+wire_code!(Health, Flow);
 
 /// A float that is known to be finite.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -511,6 +530,7 @@ pub enum EncodeError {
     /// It does not fit the buffer or [`MAX_DATAGRAM`].
     TooLarge,
     /// A count is larger than the array it counts.
+    #[cfg(test)]
     CountOutOfRange,
 }
 
@@ -518,6 +538,7 @@ impl fmt::Display for EncodeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::TooLarge => "datagram does not fit",
+            #[cfg(test)]
             Self::CountOutOfRange => "count larger than its array",
         })
     }
@@ -589,6 +610,7 @@ pub fn peek(bytes: &[u8]) -> Result<Prefix, DecodeError> {
 }
 
 /// Writes `frame` into `out`; returns the datagram's length.
+#[cfg(test)]
 pub fn encode_frame(
     frame: &Frame,
     out: &mut [u8],
@@ -628,6 +650,7 @@ pub fn encode_hello(nonce: u64, out: &mut [u8]) -> Result<usize, EncodeError> {
 }
 
 /// Reads a hello of any version (the nonce's place is frozen).
+#[cfg(test)]
 pub fn decode_hello(bytes: &[u8]) -> Result<Hello, DecodeError> {
     let mut reader = Reader { rest: bytes };
     let prefix = read_prefix(&mut reader)?;
@@ -646,6 +669,7 @@ pub fn decode_hello(bytes: &[u8]) -> Result<Hello, DecodeError> {
 
 /// Writes a hello reply into `out`; returns its length (at most
 /// [`HELLO_LEN`]).
+#[cfg(test)]
 pub fn encode_hello_reply(
     reply: &HelloReply,
     out: &mut [u8],
@@ -701,6 +725,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Leaves room for a length; returns where it goes.
+    #[cfg(test)]
     fn reserve_u16(&mut self) -> Result<usize, EncodeError> {
         let at = self.at;
         self.put(&[0, 0])?;
@@ -709,6 +734,7 @@ impl<'a> Writer<'a> {
 
     /// Fills the length reserved at `at` with the bytes written since
     /// `from`.
+    #[cfg(test)]
     fn fill_length(
         &mut self,
         at: usize,
@@ -730,6 +756,7 @@ fn put_prefix(writer: &mut Writer, kind: Kind) -> Result<(), EncodeError> {
 }
 
 /// The data header; returns where the payload length goes.
+#[cfg(test)]
 fn put_header(
     writer: &mut Writer,
     frame: &Frame,
@@ -743,6 +770,7 @@ fn put_header(
 }
 
 /// Writes `item` as a TLV if there is one.
+#[cfg(test)]
 fn put_optional<T>(
     writer: &mut Writer,
     kind: u16,
@@ -755,6 +783,7 @@ fn put_optional<T>(
     }
 }
 
+#[cfg(test)]
 fn put_tlv(
     writer: &mut Writer,
     kind: u16,
@@ -769,6 +798,7 @@ fn put_tlv(
     writer.fill_length(length_at, before)
 }
 
+#[cfg(test)]
 fn put_column(
     writer: &mut Writer,
     values: &[Value],
@@ -786,12 +816,14 @@ fn put_column(
     Ok(())
 }
 
+#[cfg(test)]
 fn first<T>(items: &[T], count: u8) -> Result<&[T], EncodeError> {
     items
         .get(..usize::from(count))
         .ok_or(EncodeError::CountOutOfRange)
 }
 
+#[cfg(test)]
 fn put_imu(writer: &mut Writer, imu: &Imu) -> Result<(), EncodeError> {
     writer.put(&[imu.health.code(), 0, 0, 0])?;
     let [r, p, y] = imu.rpy;
@@ -800,6 +832,7 @@ fn put_imu(writer: &mut Writer, imu: &Imu) -> Result<(), EncodeError> {
     put_column(writer, &[r, p, y, wx, wy, wz, ax, ay, az])
 }
 
+#[cfg(test)]
 fn put_joints(
     writer: &mut Writer,
     joints: &Joints,
@@ -810,6 +843,7 @@ fn put_joints(
     put_column(writer, first(&joints.torque, joints.count)?)
 }
 
+#[cfg(test)]
 fn put_temps(
     writer: &mut Writer,
     temps: &JointTemps,
@@ -819,6 +853,7 @@ fn put_temps(
     put_column(writer, first(&temps.driver, temps.count)?)
 }
 
+#[cfg(test)]
 fn put_faults(
     writer: &mut Writer,
     faults: &JointFaults,
@@ -831,6 +866,7 @@ fn put_faults(
     Ok(())
 }
 
+#[cfg(test)]
 fn put_pack(writer: &mut Writer, pack: &Pack) -> Result<(), EncodeError> {
     writer.put(&[pack.slot, pack.flow.code(), 0, 0])?;
     put_column(
@@ -846,6 +882,7 @@ fn put_pack(writer: &mut Writer, pack: &Pack) -> Result<(), EncodeError> {
     )
 }
 
+#[cfg(test)]
 fn put_battery(
     writer: &mut Writer,
     battery: &Battery,
@@ -858,6 +895,7 @@ fn put_battery(
     Ok(())
 }
 
+#[cfg(test)]
 fn put_state(writer: &mut Writer, state: &State) -> Result<(), EncodeError> {
     let moving_to = state.moving_to.unwrap_or(Name::EMPTY);
     let (outcome, seq, target) = match &state.request {
@@ -1619,6 +1657,18 @@ mod tests {
         let length = u16::try_from(bytes.len() - HEADER_LEN).unwrap();
         bytes[36..38].copy_from_slice(&length.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn a_newer_minor_is_read_and_a_newer_major_is_refused() {
+        let mut bytes = encoded(&full());
+        bytes[5] = 9;
+        assert_eq!(decode_frame(&bytes), Ok(full()));
+        bytes[4] = 2;
+        assert_eq!(
+            decode_frame(&bytes),
+            Err(DecodeError::UnsupportedVersion { major: 2, minor: 9 })
+        );
     }
 
     #[test]

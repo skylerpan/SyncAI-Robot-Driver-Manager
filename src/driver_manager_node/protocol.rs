@@ -411,22 +411,6 @@ mod tests {
         value(Some(raw))
     }
 
-    /// FNV-1a (64 bit): a checksum that needs no dependency.
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-        })
-    }
-
-    #[test]
-    fn the_wire_format_file_is_the_controller_s_copy() {
-        // The controller repo pins the same checksum on its original
-        // (src/operator/transport/sensor_stream.rs tests). Red here means protocol_stream.rs was
-        // edited in this repo, or copied again without updating the checksum on both sides.
-        let copy = include_str!("protocol_stream.rs");
-        assert_eq!(fnv1a(copy.as_bytes()), 0x51eb550681cd865b);
-    }
-
     #[test]
     fn command_lines() {
         assert_eq!(

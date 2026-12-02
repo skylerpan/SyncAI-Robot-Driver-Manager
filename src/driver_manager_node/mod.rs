@@ -5,7 +5,6 @@ mod health;
 mod monitor;
 mod parameters;
 mod protocol;
-#[rustfmt::skip]
 mod protocol_stream;
 mod protocol_text;
 mod publishers;

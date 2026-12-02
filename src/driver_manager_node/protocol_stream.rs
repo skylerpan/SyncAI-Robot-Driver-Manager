@@ -580,10 +580,7 @@ impl fmt::Display for DecodeError {
             Self::UnknownKind => "unknown kind",
             Self::WrongKind => "wrong kind",
             Self::UnsupportedVersion { major, minor } => {
-                return write!(
-                    formatter,
-                    "unsupported version {major}.{minor}"
-                );
+                return write!(formatter, "unsupported version {major}.{minor}");
             }
             Self::LengthMismatch => "length mismatch",
             Self::NonFinite => "non-finite float",
@@ -611,10 +608,7 @@ pub fn peek(bytes: &[u8]) -> Result<Prefix, DecodeError> {
 
 /// Writes `frame` into `out`; returns the datagram's length.
 #[cfg(test)]
-pub fn encode_frame(
-    frame: &Frame,
-    out: &mut [u8],
-) -> Result<usize, EncodeError> {
+pub fn encode_frame(frame: &Frame, out: &mut [u8]) -> Result<usize, EncodeError> {
     let mut writer = Writer::new(out);
     let length_at = put_header(&mut writer, frame)?;
     put_optional(&mut writer, TLV_IMU, &frame.imu, put_imu)?;
@@ -670,10 +664,7 @@ pub fn decode_hello(bytes: &[u8]) -> Result<Hello, DecodeError> {
 /// Writes a hello reply into `out`; returns its length (at most
 /// [`HELLO_LEN`]).
 #[cfg(test)]
-pub fn encode_hello_reply(
-    reply: &HelloReply,
-    out: &mut [u8],
-) -> Result<usize, EncodeError> {
+pub fn encode_hello_reply(reply: &HelloReply, out: &mut [u8]) -> Result<usize, EncodeError> {
     let mut writer = Writer::new(out);
     put_prefix(&mut writer, Kind::HelloReply)?;
     writer.put(&reply.nonce.to_le_bytes())?;
@@ -735,13 +726,8 @@ impl<'a> Writer<'a> {
     /// Fills the length reserved at `at` with the bytes written since
     /// `from`.
     #[cfg(test)]
-    fn fill_length(
-        &mut self,
-        at: usize,
-        from: usize,
-    ) -> Result<(), EncodeError> {
-        let length = u16::try_from(self.at - from)
-            .map_err(|_| EncodeError::TooLarge)?;
+    fn fill_length(&mut self, at: usize, from: usize) -> Result<(), EncodeError> {
+        let length = u16::try_from(self.at - from).map_err(|_| EncodeError::TooLarge)?;
         self.out
             .get_mut(at..at + 2)
             .ok_or(EncodeError::TooLarge)?
@@ -757,10 +743,7 @@ fn put_prefix(writer: &mut Writer, kind: Kind) -> Result<(), EncodeError> {
 
 /// The data header; returns where the payload length goes.
 #[cfg(test)]
-fn put_header(
-    writer: &mut Writer,
-    frame: &Frame,
-) -> Result<usize, EncodeError> {
+fn put_header(writer: &mut Writer, frame: &Frame) -> Result<usize, EncodeError> {
     put_prefix(writer, Kind::Data)?;
     writer.put(&frame.session.to_le_bytes())?;
     writer.put(&frame.seq.to_le_bytes())?;
@@ -799,10 +782,7 @@ fn put_tlv(
 }
 
 #[cfg(test)]
-fn put_column(
-    writer: &mut Writer,
-    values: &[Value],
-) -> Result<(), EncodeError> {
+fn put_column(writer: &mut Writer, values: &[Value]) -> Result<(), EncodeError> {
     let mut mask = 0u64;
     for (index, value) in values.iter().enumerate().take(64) {
         if value.is_some() {
@@ -833,10 +813,7 @@ fn put_imu(writer: &mut Writer, imu: &Imu) -> Result<(), EncodeError> {
 }
 
 #[cfg(test)]
-fn put_joints(
-    writer: &mut Writer,
-    joints: &Joints,
-) -> Result<(), EncodeError> {
+fn put_joints(writer: &mut Writer, joints: &Joints) -> Result<(), EncodeError> {
     writer.put(&[joints.health.code(), joints.count, 0, 0])?;
     put_column(writer, first(&joints.position, joints.count)?)?;
     put_column(writer, first(&joints.velocity, joints.count)?)?;
@@ -844,20 +821,14 @@ fn put_joints(
 }
 
 #[cfg(test)]
-fn put_temps(
-    writer: &mut Writer,
-    temps: &JointTemps,
-) -> Result<(), EncodeError> {
+fn put_temps(writer: &mut Writer, temps: &JointTemps) -> Result<(), EncodeError> {
     writer.put(&[temps.count, 0, 0, 0])?;
     put_column(writer, first(&temps.motor, temps.count)?)?;
     put_column(writer, first(&temps.driver, temps.count)?)
 }
 
 #[cfg(test)]
-fn put_faults(
-    writer: &mut Writer,
-    faults: &JointFaults,
-) -> Result<(), EncodeError> {
+fn put_faults(writer: &mut Writer, faults: &JointFaults) -> Result<(), EncodeError> {
     writer.put(&[faults.count, 0, 0, 0])?;
     for fault in first(&faults.entries, faults.count)? {
         let [low, high] = fault.detail.to_le_bytes();
@@ -883,10 +854,7 @@ fn put_pack(writer: &mut Writer, pack: &Pack) -> Result<(), EncodeError> {
 }
 
 #[cfg(test)]
-fn put_battery(
-    writer: &mut Writer,
-    battery: &Battery,
-) -> Result<(), EncodeError> {
+fn put_battery(writer: &mut Writer, battery: &Battery) -> Result<(), EncodeError> {
     writer.put(&[battery.health.code(), battery.pack_count, 0, 0])?;
     put_pack(writer, &battery.system)?;
     for pack in first(&battery.packs, battery.pack_count)? {
@@ -965,10 +933,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A column of `count` values into the front of an `N` wide array.
-    fn column<const N: usize>(
-        &mut self,
-        count: u8,
-    ) -> Result<[Value; N], DecodeError> {
+    fn column<const N: usize>(&mut self, count: u8) -> Result<[Value; N], DecodeError> {
         let count = usize::from(count);
         let mask = self.u64()?;
         if count > N.min(64) || (count < 64 && mask >> count != 0) {
@@ -1036,9 +1001,7 @@ fn read_header(reader: &mut Reader) -> Result<Frame, DecodeError> {
 }
 
 /// The next TLV: its type, its rev and a reader over its value.
-fn next_tlv<'a>(
-    reader: &mut Reader<'a>,
-) -> Result<(u16, u16, Reader<'a>), DecodeError> {
+fn next_tlv<'a>(reader: &mut Reader<'a>) -> Result<(u16, u16, Reader<'a>), DecodeError> {
     let kind = reader.u16()?;
     let length = usize::from(reader.u16()?);
     let rev = reader.u16()?;
@@ -1049,11 +1012,7 @@ fn next_tlv<'a>(
 
 /// Reads one TLV's value into its place in `frame`; unknown types are
 /// left alone. Bytes after the fields this version knows are ignored.
-fn read_tlv(
-    frame: &mut Frame,
-    kind: u16,
-    body: &mut Reader,
-) -> Result<(), DecodeError> {
+fn read_tlv(frame: &mut Frame, kind: u16, body: &mut Reader) -> Result<(), DecodeError> {
     match kind {
         TLV_IMU => set_once(&mut frame.imu, body, read_imu),
         TLV_JOINTS => set_once(&mut frame.joints, body, read_joints),
@@ -1131,8 +1090,7 @@ fn read_faults(reader: &mut Reader) -> Result<JointFaults, DecodeError> {
 
 fn read_pack(reader: &mut Reader) -> Result<Pack, DecodeError> {
     let [slot, flow, _, _] = reader.array()?;
-    let [voltage, current, soc, soh, max_temp, min_cell_voltage] =
-        reader.column::<6>(6)?;
+    let [voltage, current, soc, soh, max_temp, min_cell_voltage] = reader.column::<6>(6)?;
     Ok(Pack {
         slot,
         flow: code(Flow::from_code(flow))?,
@@ -1164,8 +1122,16 @@ fn read_battery(reader: &mut Reader) -> Result<Battery, DecodeError> {
 }
 
 fn read_state(reader: &mut Reader) -> Result<State, DecodeError> {
-    let [stop, outcome, flags, behavior_len, moving_len, target_len, _, _] =
-        reader.array()?;
+    let [
+        stop,
+        outcome,
+        flags,
+        behavior_len,
+        moving_len,
+        target_len,
+        _,
+        _,
+    ] = reader.array()?;
     let seq = reader.u64()?;
     let behavior = reader.name(behavior_len)?;
     let moving_to = reader.name(moving_len)?;
@@ -1179,11 +1145,7 @@ fn read_state(reader: &mut Reader) -> Result<State, DecodeError> {
 }
 
 /// Outcome code 0 means there has been no request.
-fn request_of(
-    outcome: u8,
-    seq: u64,
-    target: Name,
-) -> Result<Option<Request>, DecodeError> {
+fn request_of(outcome: u8, seq: u64, target: Name) -> Result<Option<Request>, DecodeError> {
     if outcome == 0 {
         return Ok(None);
     }
@@ -1470,8 +1432,8 @@ mod tests {
             &frame,
             &[
                 &[0x05, 0x00, 0x4c, 0x00, 0x01, 0x00, 0x00, 0x00],
-                &[0x01, 0x01, 0, 0], // health ok, 1 pack
-                &[0x00, 0x02, 0, 0], // system: discharging
+                &[0x01, 0x01, 0, 0],          // health ok, 1 pack
+                &[0x00, 0x02, 0, 0],          // system: discharging
                 &[0x37, 0, 0, 0, 0, 0, 0, 0], // valid: all but soh
                 &N48,
                 &MINUS_ONE,
@@ -1479,7 +1441,7 @@ mod tests {
                 &ZERO,
                 &N25,
                 &THREE,
-                &[0x00, 0x03, 0, 0], // pack in slot 0: idle
+                &[0x00, 0x03, 0, 0],          // pack in slot 0: idle
                 &[0x01, 0, 0, 0, 0, 0, 0, 0], // valid: voltage
                 &N48,
                 &ZERO,
@@ -1691,8 +1653,7 @@ mod tests {
 
     #[test]
     fn the_same_tlv_twice_is_rejected() {
-        let faults =
-            [0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+        let faults = [0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
         let frame = Frame {
             faults: Some(super::tests::faults(&[])),
             ..bare()
@@ -1818,10 +1779,7 @@ mod tests {
             encode_frame(&full(), &mut small),
             Err(EncodeError::TooLarge)
         );
-        assert_eq!(
-            encode_hello(1, &mut [0u8; 10]),
-            Err(EncodeError::TooLarge)
-        );
+        assert_eq!(encode_hello(1, &mut [0u8; 10]), Err(EncodeError::TooLarge));
     }
 
     #[test]
@@ -1879,10 +1837,7 @@ mod tests {
         assert_eq!(Name::new(&"x".repeat(33)), None);
         assert_eq!(Name::truncated(&"x".repeat(40)).as_str(), "x".repeat(32));
         // 11 three-byte characters are 33 bytes: the last one is dropped
-        assert_eq!(
-            Name::truncated(&"趴".repeat(11)).as_str(),
-            "趴".repeat(10)
-        );
+        assert_eq!(Name::truncated(&"趴".repeat(11)).as_str(), "趴".repeat(10));
         assert_eq!(Name::truncated("").as_str(), "");
         assert_eq!(format!("{:?}", name("rest")), "Name(\"rest\")");
     }
@@ -1995,8 +1950,7 @@ mod tests {
         // pure noise of every small length
         for _ in 0..20_000 {
             let length = next(&mut state) as usize % 700;
-            let bytes: Vec<u8> =
-                (0..length).map(|_| next(&mut state) as u8).collect();
+            let bytes: Vec<u8> = (0..length).map(|_| next(&mut state) as u8).collect();
             decode_all(&bytes);
         }
     }

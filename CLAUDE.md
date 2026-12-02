@@ -59,14 +59,14 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 | File | Responsibility |
 | --- | --- |
 | `mod.rs` | Wiring: parameters → two UDP sockets → workers / services / telemetry thread |
-| `protocol.rs` | **Pure functions**: command lines out, stream values -> message values in; no sockets / Node / ROS message types; its unit tests live here |
-| `sensor_stream.rs` | The sensor stream's wire format. **A byte-for-byte copy** of `crates/protocols/sensor_stream/src/lib.rs` in SyncAI-Device-MotorControl: never edit it here, change it there and copy it again (it keeps that repo's formatting, hence `#[rustfmt::skip]`) |
+| `protocol.rs` | **Pure functions**: command lines out, decoded frame -> message values in; no sockets / Node / ROS message types; its unit tests live here |
+| `protocol_stream.rs` | **Pure functions**: the binary sensor stream and its handshake, decoded. This repo's own code (it began as a copy of the controller's `crates/protocols/sensor_stream/src/lib.rs` and no longer tracks it). The contract with the controller is the wire layout in the file header, the version numbers and the `*_vector` tests' literal bytes: never change a vector to make a test pass, a changed vector means the format changed and the controller must change with it (and the version goes up). The encoding half is `#[cfg(test)]`: only tests play the controller |
 | `commander.rs` | The only thing that sends to the controller: a pure state machine (`Commander`) on its own `std::thread`, fed intents and the controller's state through one queue. Read its header before touching anything that sends |
 | `background.rs` | `BackgroundThread`: stops and joins when dropped |
 | `parameters.rs` | Velocity gains (`MandatoryParameter`, >= 0), UDP addresses (`ReadOnlyParameter`) |
 | `session.rs` | UDP sockets (telemetry `listen`, command `connect`) |
 | `command.rs` | `CommandLink` (queues intents for the commander), `PolicyMode` (the last `set_policy_mode` value), `SafetyLock` (no automatic trigger yet; `set_safety_lock` engages / releases it, and its release also asks the commander to clear the controller's stop) |
-| `text_reply.rs` | **Pure functions**: the controller's text replies (`kind=status` / `request` / `state`), parsed once here. A name it does not know is unknown, not guessed. Test vectors are lines captured from the real controller: capture again rather than hand-write when the controller's format changes |
+| `protocol_text.rs` | **Pure functions**: the controller's text replies (`kind=status` / `request` / `state`), parsed once here. A name it does not know is unknown, not guessed. Test vectors are lines captured from the real controller: capture again rather than hand-write when the controller's format changes |
 | `telemetry.rs` | `std::thread` that receives the sensor stream and (on a clone of the command socket, non-blocking) the controller's text replies, sends the handshake once a second, publishes ROS messages and hands the controller's state to the commander. Which source is used is decided in one place, `source()`: the stream if a datagram came within 100 ms, else text replies newer than the last stream datagram and within 2.5 s, else unknown. `Intake` holds every decision and has no socket, clock or ROS in it; `TextView` turns text replies into the same `Frame` the stream carries so `protocol.rs` is the only conversion. The telemetry thread never sends on the command socket: it asks the commander (`Input::Listen`), which sends one empty line when it is idle |
 | `health.rs` | **Pure** sensor bookkeeping (`SensorHealth`: rates, statuses, the stdout table); unit tested |
 | `monitor.rs` | Lidar / camera subscriptions (counted only) and the `monitor` thread that prints the table |
@@ -76,7 +76,7 @@ Threads: `cmd_vel` has one rclrs Worker, and the four services share one Worker 
 C++ version's two MutuallyExclusive callback groups; the two workers run in parallel). Telemetry has
 its own `std::thread`. The lidar / camera subscriptions have a third Worker, and the status table
 its own `std::thread`; all of them write or read the shared `Arc<SensorHealth>`. New packet parsing
-logic goes in `protocol.rs`, with unit tests.
+logic goes in the `protocol*.rs` files (this directory is flat: no sub-directories), with unit tests.
 
 ## rclrs pitfalls (all hit in practice)
 

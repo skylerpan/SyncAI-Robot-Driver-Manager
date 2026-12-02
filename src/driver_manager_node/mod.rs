@@ -101,7 +101,9 @@ impl DriverManagerNode {
         );
 
         // The controller answers on the socket commands go out of; telemetry reads those
-        // answers from a second handle to the same socket
+        // answers from a second handle to the same socket. It is one socket with two handles:
+        // telemetry sets it non-blocking, so the commander's sends stop waiting too, and a
+        // datagram that meets a full send buffer is lost (logged, and repeated like any other)
         let replies = command_session
             .socket
             .try_clone()

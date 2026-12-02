@@ -113,9 +113,9 @@ cargo test --target-dir /workspace/build/.clippy
 │   └── driver_manager_node/
 │       ├── mod.rs          # wiring: parameters → sockets → pub/sub/service → telemetry and commander threads
 │       ├── parameters.rs   # velocity gains (dynamically settable), UDP addresses (read-only)
-│       ├── protocol.rs     # pure: command lines out, stream values -> message values in
-│       ├── sensor_stream.rs # the stream's wire format: a verbatim copy from the controller repo, never edited here
-│       ├── text_reply.rs   # pure: the controller's text replies, parsed (used while the stream is down)
+│       ├── protocol.rs     # pure: command lines out, decoded frame -> message values in
+│       ├── protocol_stream.rs # pure: the binary sensor stream and its handshake, decoded
+│       ├── protocol_text.rs # pure: the controller's text replies, parsed (used while the stream is down)
 │       ├── session.rs      # UDP sockets
 │       ├── command.rs      # the queue to the commander, the remembered policy, safety lock
 │       ├── commander.rs    # the only sender: state machine that turns intents into datagrams
@@ -261,7 +261,7 @@ thread-safe: the gains are ROS parameters, the safety lock is an `AtomicBool`, a
 cd /workspace/src/syncai_driver_manager && cargo test --target-dir /workspace/build/.clippy
 ```
 
-`protocol.rs` and `health.rs` are pure functions, so their unit tests need neither a ROS
+The `protocol*.rs` files and `health.rs` are pure functions, so their unit tests need neither a ROS
 environment nor the robot. For end-to-end tests use loopback
 (`-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1` plus different ports) and a
 separate `ROS_DOMAIN_ID`, and **never send commands to `192.168.1.120`**: that is the real robot's
@@ -360,9 +360,21 @@ second instead of 20 times: the controller answers whoever spoke last.
 connected to `command_target_ip:command_target_port`, so the kernel delivers nothing from
 anywhere else to it.
 
-**The wire format** of the stream is `src/driver_manager_node/sensor_stream.rs`, a byte-for-byte
-copy of `crates/protocols/sensor_stream/src/lib.rs` in the controller repo. Change it there and
-copy it again; both repos carry the same fixed byte vectors in its tests.
+**The wire format** of the stream is written out at the top of
+`src/driver_manager_node/protocol_stream.rs`, which is this repo's own decoder. The contract with
+the controller is those bytes, the version numbers in every datagram and the evolution rules, not
+shared source: the controller (SyncAI-Device-MotorControl, `crates/protocols/sensor_stream`) has
+its own implementation and this repo builds without seeing it. The two are held together by the
+fixed byte vectors in that file's tests (`*_vector`), which the controller's tests pin its
+encoder to as well. A format change bumps the version and changes those vectors on both sides; a
+datagram with another major version is refused and logged, a newer minor is read (unknown TLVs
+and appended bytes are skipped).
+
+**A command is dropped, not delayed, if the send buffer is full.** Telemetry reads the replies
+from a second handle to the command socket and sets it non-blocking; both handles are one socket,
+so the commander's sends do not wait either. A UDP send only waits when the send buffer is full,
+and then the datagram is lost with a `[Command] send ... failed` warning; a request and an
+estop are repeated until the controller shows it took them, and `cmd_vel` keeps arriving.
 
 ## Code highlights
 

@@ -59,8 +59,7 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 | File | Responsibility |
 | --- | --- |
 | `mod.rs` | Wiring: parameters → one UDP socket → workers / services / telemetry thread |
-| `protocol.rs` | **Pure**: command lines, the `mode` motion numbers, how each stop reason is cleared; unit tested |
-| `protocol_text.rs` | **Pure**: the controller's `key=value` replies parsed (status, values, refusals); samples captured from the real controller |
+| `protocol.rs` | **Pure**: command lines, the controller's `key=value` replies parsed (status, values, refusals), the `mode` motion numbers, how each stop reason is cleared; unit tested against samples captured from the real controller |
 | `commander.rs` | **Pure**: the rule that turns intents and the controller's status into the next line to send; its header holds the rule table, each rule has a test |
 | `parameters.rs` | Velocity gains (`MandatoryParameter`, >= 0), UDP addresses (`ReadOnlyParameter`) |
 | `session.rs` | The one UDP socket (bound to the reply address, connected to the controller) |
@@ -74,7 +73,7 @@ Threads: `cmd_vel` has one rclrs Worker, and the four services share one Worker 
 C++ version's two MutuallyExclusive callback groups; the two workers run in parallel). Telemetry has
 its own `std::thread`. The lidar / camera subscriptions have a third Worker, and the status table
 its own `std::thread`; all of them write or read the shared `Arc<SensorHealth>`. New parsing goes
-in `protocol_text.rs` and new sending rules in `commander.rs`, both with unit tests. One unlock
+in `protocol.rs` and new sending rules in `commander.rs`, both with unit tests. One unlock
 sends one `reset`: never make it repeat (see the header of `commander.rs`).
 
 ## rclrs pitfalls (all hit in practice)

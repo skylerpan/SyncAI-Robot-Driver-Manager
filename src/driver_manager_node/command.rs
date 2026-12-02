@@ -1,4 +1,3 @@
-use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -8,7 +7,8 @@ use ros_env::std_msgs::msg::Bool;
 
 use super::commander::{Commander, Intent, Output};
 use super::health::SensorHealth;
-use super::protocol_text::State;
+use super::protocol::State;
+use super::session::UdpSession;
 
 const LOG_THROTTLE: Duration = Duration::from_secs(1);
 
@@ -21,7 +21,7 @@ const LOG_THROTTLE: Duration = Duration::from_secs(1);
 /// watches. Every send, and every local failure, is counted in `health` for the monitor's
 /// command row.
 pub struct CommandLink {
-    socket: Arc<UdpSocket>,
+    session: Arc<UdpSession>,
     health: Arc<SensorHealth>,
     policy: Arc<PolicyMode>,
     logger: Logger,
@@ -30,17 +30,30 @@ pub struct CommandLink {
 
 impl CommandLink {
     pub fn new(
-        socket: Arc<UdpSocket>,
+        session: Arc<UdpSession>,
         health: Arc<SensorHealth>,
         policy: Arc<PolicyMode>,
         logger: Logger,
     ) -> Self {
         Self {
-            socket,
+            session,
             health,
             policy,
             logger,
             commander: Mutex::default(),
+        }
+    }
+
+    fn send(&self, command: &str) {
+        let result = self.session.socket.send(command.as_bytes());
+        self.health.record_command(result.is_ok());
+        if let Err(e) = result {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Command] send {:?} to {:?} failed: {e}",
+                command.trim_end(),
+                self.session.peer_addr,
+            );
         }
     }
 
@@ -68,15 +81,7 @@ impl CommandLink {
         let mut commander = self.lock();
         let out = decide(&mut commander, self.policy.get(), Instant::now());
         if let Some(line) = &out.line {
-            let result = self.socket.send(line.as_bytes());
-            self.health.record_command(result.is_ok());
-            if let Err(e) = result {
-                log_warn!(
-                    self.logger.throttle(LOG_THROTTLE),
-                    "[Command] send {:?} failed: {e}",
-                    line.trim_end(),
-                );
-            }
+            self.send(line);
         }
         if let Some(warning) = out.warning {
             log_warn!(&self.logger, "[Command] {warning}");

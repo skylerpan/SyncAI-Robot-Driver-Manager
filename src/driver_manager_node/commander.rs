@@ -34,10 +34,9 @@
 use std::time::{Duration, Instant};
 
 use super::protocol::{
-    Clearing, ESTOP_LINE, LISTEN_LINE, RESET_LINE, RESUME_LINE, clearing_for, is_locomotion,
-    locomotion_for, vel_line,
+    Clearing, ESTOP_LINE, LISTEN_LINE, RESET_LINE, RESUME_LINE, State, Stop, clearing_for,
+    is_locomotion, locomotion_for, vel_line,
 };
-use super::protocol_text::{State, Stop};
 
 /// How often an emergency stop or a `resume` is repeated until the controller shows it.
 pub const REPEAT: Duration = Duration::from_millis(50);

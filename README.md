@@ -113,8 +113,7 @@ cargo test --target-dir /workspace/build/.clippy
 │   └── driver_manager_node/
 │       ├── mod.rs          # wiring: parameters → sockets → pub/sub/service → telemetry thread
 │       ├── parameters.rs   # velocity gains (dynamically settable), UDP addresses (read-only)
-│       ├── protocol.rs     # pure: command lines, mode numbers, how a stop is cleared
-│       ├── protocol_text.rs # pure: the controller's text replies, parsed
+│       ├── protocol.rs     # pure: command lines, the controller's text replies, mode numbers
 │       ├── commander.rs    # pure: decides the next line to send (goals, estop, unlock)
 │       ├── session.rs      # the one UDP socket
 │       ├── command.rs      # CommandLink (the only sender, a lock around the commander), safety lock
@@ -259,8 +258,8 @@ thread that asked.
 cd /workspace/src/syncai_driver_manager && cargo test --target-dir /workspace/build/.clippy
 ```
 
-`protocol.rs`, `protocol_text.rs`, `commander.rs` and `health.rs` are pure, so their unit tests
-need neither a ROS environment nor the robot; the reply samples in `protocol_text.rs` were
+`protocol.rs`, `commander.rs` and `health.rs` are pure, so their unit tests
+need neither a ROS environment nor the robot; the reply samples in `protocol.rs` were
 captured from the real controller. For end-to-end tests use loopback
 (`-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1` plus different ports) and a
 separate `ROS_DOMAIN_ID`, and **never send commands to `192.168.1.120`**: that is the real robot's

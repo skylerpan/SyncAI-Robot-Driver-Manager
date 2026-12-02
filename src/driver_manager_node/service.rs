@@ -193,9 +193,8 @@ mod tests {
     use std::net::UdpSocket;
     use std::time::Duration;
 
-    use super::super::protocol::{ESTOP_LINE, LISTEN_LINE, RESET_LINE, RESUME_LINE};
-    use super::super::protocol_text::{State, Stop};
-    use super::super::session;
+    use super::super::protocol::{ESTOP_LINE, LISTEN_LINE, RESET_LINE, RESUME_LINE, State, Stop};
+    use super::super::session::UdpSession;
     use super::*;
 
     const ASK_STAND: &str = "vel 0.000000 0.000000 0.000000\nstand\n";
@@ -207,12 +206,12 @@ mod tests {
         listener
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
-        let socket = session::open(
+        let session = UdpSession::open(
             "127.0.0.1:0".parse().unwrap(),
             listener.local_addr().unwrap(),
         );
         let command = CommandLink::new(
-            Arc::new(socket.unwrap()),
+            Arc::new(session.unwrap()),
             Arc::default(),
             Arc::default(),
             Logger::default(),

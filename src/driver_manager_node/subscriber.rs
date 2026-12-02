@@ -37,11 +37,11 @@ impl Subscribers {
                         return;
                     }
                     // Quadruped planar command: forward velocity, lateral velocity, yaw rate
-                    let velocity = protocol::scale_velocity(
+                    let (vx, vy, wz) = protocol::scale_velocity(
                         [msg.linear.x, msg.linear.y, msg.angular.z],
                         &ctx.velocity_scale.gains(),
                     );
-                    ctx.command.intend(Intent::Velocity(velocity));
+                    ctx.command.intend(Intent::Velocity([vx, vy, wz]));
                 },
             )?,
             _worker: worker,

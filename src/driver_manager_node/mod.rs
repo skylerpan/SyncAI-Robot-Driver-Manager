@@ -4,7 +4,6 @@ mod health;
 mod monitor;
 mod parameters;
 mod protocol;
-mod protocol_text;
 mod publishers;
 mod service;
 mod session;
@@ -22,8 +21,9 @@ use monitor::{MonitorWorker, SensorSubscriptions};
 use parameters::{MonitorConfig, UdpConfig, VelocityScale};
 use publishers::Publishers;
 use service::{ServiceContext, Services};
+use session::UdpSession;
 use subscriber::{CmdVelContext, Subscribers};
-use telemetry::{TelemetryContext, TelemetryWorker};
+use telemetry::TelemetryWorker;
 
 /// The boundary between ROS 2 and the gait controller: nothing below this node is ROS.
 ///
@@ -68,16 +68,17 @@ impl DriverManagerNode {
         let health = Arc::new(SensorHealth::default());
 
         // One socket: commands leave from the address the controller's replies come back to
-        let (telemetry_addr, command_addr) =
-            (udp_config.telemetry_addr()?, udp_config.command_addr()?);
-        let socket = Arc::new(
-            session::open(telemetry_addr, command_addr)
+        let command_addr = udp_config.command_addr()?;
+        let session = Arc::new(
+            UdpSession::open(udp_config.telemetry_addr()?, command_addr)
                 .map_err(|e| format!("failed to open the UDP socket: {e}"))?,
         );
 
         log_info!(
             node.logger(),
-            "[DriverManagerNode] Replies on {telemetry_addr}, command to {command_addr}",
+            "[DriverManagerNode] Telemetry on {}, command to {}",
+            session.local_addr,
+            command_addr,
         );
         log_info!(
             node.logger(),
@@ -92,7 +93,7 @@ impl DriverManagerNode {
 
         let policy = Arc::new(PolicyMode::default());
         let command = Arc::new(CommandLink::new(
-            Arc::clone(&socket),
+            Arc::clone(&session),
             Arc::clone(&health),
             Arc::clone(&policy),
             node.logger().clone(),
@@ -122,15 +123,13 @@ impl DriverManagerNode {
         )?;
 
         let telemetry = TelemetryWorker::spawn(
-            socket,
-            TelemetryContext {
-                publishers: Publishers::create(&node)?,
-                health: Arc::clone(&health),
-                command,
-                policy,
-                clock: node.get_clock(),
-                logger: node.logger().clone(),
-            },
+            session,
+            Publishers::create(&node)?,
+            Arc::clone(&health),
+            command,
+            policy,
+            node.get_clock(),
+            node.logger().clone(),
         )?;
 
         let sensor_subscriptions = SensorSubscriptions::create(&node, Arc::clone(&health))?;

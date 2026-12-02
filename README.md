@@ -247,6 +247,19 @@ thread-safe: the gains are ROS parameters, the safety lock is an `AtomicBool`, a
   service still answers success, as it always did. Afterwards the controller waits for a stand
   command (key 0); it does not stand up by itself. `safety_locked` still shows this node's lock
   only; the controller's stop shows as motion state 3 in `mode`.
+* **One release sends one `reset`.** Every `reset` makes the controller clear and re-enable all
+  the motors and restart its safety timers, and it does not report on the wire whether it refused
+  one, so this node does not repeat it: it sends one datagram and then watches the stop reason
+  for a second (a `resume` still follows if that is what is left, and a stop that stays is logged
+  with its code). If that datagram is lost, or the fault is still there, the release does
+  nothing: call `set_safety_lock(false)` again, as with the old controller. `resume` moves no
+  motor and is still repeated until the stop is gone, for at most a second.
+* **A release the controller refused still looks released from outside.** `set_safety_lock`
+  answers success and `safety_locked` goes false, because both describe this node's own lock;
+  anything that only reads `safety_locked` (the web console's stop indicator does) shows the
+  robot as released while the controller is still stopped. What tells the truth is `mode`
+  (motion state stays 3), a stand key that does nothing, and this node's
+  `still stopped after reset (stop code N)` warning. Known and left as is for now.
 * **Failed command sends are logged** (throttled to once a second); the C++ version discards the
   return value of `sendto()`.
 * **There is no SIGINT handler.** rclrs does not handle signals, so Ctrl-C / `ros2 launch` shutdown

@@ -15,6 +15,12 @@
 //! * lie down while walking: `stand`, then `rest`;
 //! * release a stop: `reset` or `resume` depending on why the controller stopped.
 //!
+//! `reset` is the one request that is not repeated: one unlock sends one `reset`. Each `reset`
+//! makes the controller clear and re-enable every motor and restart its safety timers, and
+//! whether it was refused is not on the wire, so repeating it "until it works" hammers the
+//! motors while a fault is still there. If the datagram is lost the unlock does nothing and
+//! the person asks again, as with the old controller.
+//!
 //! Rules (each has a test below):
 //!
 //! * While a request is unconfirmed every datagram carries its line, and the velocity is 0.
@@ -57,7 +63,8 @@ pub const RETRY_REFUSED: Duration = Duration::from_millis(250);
 pub const PLAN_DEADLINE: Duration = Duration::from_secs(8);
 /// An emergency stop is repeated until the controller reports a stop, at most this long.
 pub const ESTOP_REPEAT: Duration = Duration::from_secs(1);
-/// `reset` / `resume` is repeated until the stop reason changes, at most this long.
+/// How long an unlock watches the stop reason: `resume` is repeated until it changes, `reset`
+/// was sent once and is only watched. A stop that is still there after this is reported.
 pub const CLEAR_DEADLINE: Duration = Duration::from_secs(1);
 /// Without the controller's state: silence between the blind `reset` and `resume`, so the
 /// second datagram cannot replace the first before the controller has read it.
@@ -150,11 +157,10 @@ struct Plan {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Unlock {
-    /// Repeating `line` until the stop reason changes
-    Known {
-        line: &'static str,
-        deadline: Instant,
-    },
+    /// Repeating `resume` until the stop reason changes
+    Resuming { deadline: Instant },
+    /// `reset` went out once; sending nothing, watching what the stop reason becomes
+    ResetSent { deadline: Instant },
     /// State unknown, `reset` sent: silent until `until`, then `resume` once
     BlindGap { until: Instant },
 }
@@ -301,8 +307,13 @@ impl Commander {
         };
         self.unlock = match clearing_for(state.stop) {
             Clearing::NotStopped => None,
-            Clearing::Resume => Some(known(RESUME_LINE, now)),
-            Clearing::Reset => Some(known(RESET_LINE, now)),
+            Clearing::Resume => Some(resuming(now)),
+            Clearing::Reset => {
+                self.once = Some(RESET_LINE);
+                Some(Unlock::ResetSent {
+                    deadline: now + CLEAR_DEADLINE,
+                })
+            }
             Clearing::Impossible => {
                 out.warnings.push(format!(
                     "the controller's stop cannot be released (stop code {}): restart the \
@@ -395,16 +406,33 @@ impl Commander {
                 }
                 false
             }
-            Some(Unlock::Known { line, deadline }) => {
-                self.unlock = self.unlock_after(line, deadline, now, out);
-                self.unlock.is_some()
+            Some(unlock @ Unlock::Resuming { deadline }) => {
+                self.watch_unlock(unlock, RESUME_LINE, deadline, now, out)
+            }
+            Some(unlock @ Unlock::ResetSent { deadline }) => {
+                self.watch_unlock(unlock, RESET_LINE, deadline, now, out)
             }
         }
     }
 
-    /// Where an unlock that is repeating `line` stands, given the controller's state now.
+    /// Moves an unlock that sent `line` forward; returns whether it is asking again, which
+    /// only `resume` does.
+    fn watch_unlock(
+        &mut self,
+        unlock: Unlock,
+        line: &'static str,
+        deadline: Instant,
+        now: Instant,
+        out: &mut Output,
+    ) -> bool {
+        self.unlock = self.unlock_after(unlock, line, deadline, now, out);
+        matches!(self.unlock, Some(Unlock::Resuming { .. }))
+    }
+
+    /// Where an unlock that sent `line` stands, given the controller's state now.
     fn unlock_after(
         &mut self,
+        unlock: Unlock,
         line: &'static str,
         deadline: Instant,
         now: Instant,
@@ -416,7 +444,7 @@ impl Commander {
             // `reset` cleared what it could and a stop that needs `resume` is left
             Some(Clearing::Resume) if line == RESET_LINE => {
                 self.resend_at = None;
-                Some(known(RESUME_LINE, now))
+                Some(resuming(now))
             }
             _ if now >= deadline => {
                 out.warnings.push(format!(
@@ -426,7 +454,7 @@ impl Commander {
                 ));
                 None
             }
-            _ => Some(Unlock::Known { line, deadline }),
+            _ => Some(unlock),
         }
     }
 
@@ -537,8 +565,8 @@ impl Commander {
         if self.estop_until.is_some() {
             text.push_str(ESTOP_LINE);
         }
-        if let Some(Unlock::Known { line, .. }) = self.unlock {
-            text.push_str(line);
+        if let Some(Unlock::Resuming { .. }) = self.unlock {
+            text.push_str(RESUME_LINE);
         }
         text.push_str(self.once.unwrap_or_default());
         if let Some(Plan {
@@ -592,9 +620,8 @@ fn verdict_of(outcome: Outcome) -> Verdict {
     }
 }
 
-fn known(line: &'static str, now: Instant) -> Unlock {
-    Unlock::Known {
-        line,
+fn resuming(now: Instant) -> Unlock {
+    Unlock::Resuming {
         deadline: now + CLEAR_DEADLINE,
     }
 }
@@ -1138,11 +1165,79 @@ mod tests {
         ] {
             let mut bench = Bench::knowing(stopped(stop));
             assert_eq!(bench.intent(0, Intent::Unlock), text(line), "{stop:?}");
-            assert_eq!(bench.tick(50), text(line), "{stop:?}");
+            // `resume` is asked again until the stop is gone; `reset` goes out once
+            let again = if line == "resume\n" { text(line) } else { None };
+            assert_eq!(bench.tick(50), again, "{stop:?}");
             // released: nothing more
             assert_eq!(bench.feedback(60, Some(running("rest"))), None);
             assert_eq!(bench.tick(110), None);
         }
+    }
+
+    #[test]
+    fn a_reset_goes_out_once_however_long_the_fault_stays() {
+        let mut bench = Bench::knowing(stopped(Stop::Hardware));
+        assert_eq!(bench.intent(0, Intent::Unlock), text("reset\n"));
+        let mut warnings = Vec::new();
+        for ms in (10..=1_500).step_by(10) {
+            // the controller keeps reporting the same stop
+            let out = bench.step(ms, Input::Feedback(Some(stopped(Stop::Hardware))));
+            assert_eq!(out.datagram, None, "{ms}");
+            warnings.extend(out.warnings.into_iter().map(|warning| (ms, warning)));
+        }
+        assert_eq!(
+            warnings,
+            [(
+                1_000,
+                "the controller is still stopped after reset (stop code 2)".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_reset_is_not_sent_again_when_another_fault_shows_instead() {
+        let mut bench = Bench::knowing(stopped(Stop::Hardware));
+        assert_eq!(bench.intent(0, Intent::Unlock), text("reset\n"));
+        assert_eq!(
+            bench.feedback(10, Some(stopped(Stop::InvalidActions))),
+            None
+        );
+        assert_eq!(bench.tick(60), None);
+        let out = bench.step(1_000, Input::Tick);
+        assert_eq!(out.datagram, None);
+        assert_eq!(
+            out.warnings,
+            ["the controller is still stopped after reset (stop code 3)"]
+        );
+    }
+
+    #[test]
+    fn a_second_unlock_sends_a_second_reset() {
+        let mut bench = Bench::knowing(stopped(Stop::Hardware));
+        assert_eq!(bench.intent(0, Intent::Unlock), text("reset\n"));
+        assert_eq!(bench.tick(100), None);
+        // the person presses again, during the wait or after it
+        assert_eq!(bench.intent(200, Intent::Unlock), text("reset\n"));
+        assert_eq!(bench.tick(1_300), None);
+        assert_eq!(bench.intent(1_400, Intent::Unlock), text("reset\n"));
+    }
+
+    #[test]
+    fn a_cmd_vel_while_a_reset_is_watched_is_neither_sent_nor_kept() {
+        let mut bench = Bench::knowing(stopped(Stop::Hardware));
+        bench.intent(0, Intent::Unlock);
+        assert_eq!(bench.intent(100, Intent::Velocity([0.5, 0.0, 0.0])), None);
+        // released: the velocity from before does not go out, and no late zero follows
+        assert_eq!(bench.feedback(200, Some(running("rest"))), None);
+        assert_eq!(bench.tick(250), None);
+        assert_eq!(bench.tick(500), None);
+    }
+
+    #[test]
+    fn listen_stays_quiet_while_a_reset_is_watched() {
+        let mut bench = Bench::knowing(stopped(Stop::Hardware));
+        bench.intent(0, Intent::Unlock);
+        assert_eq!(bench.step(900, Input::Listen).datagram, None);
     }
 
     #[test]

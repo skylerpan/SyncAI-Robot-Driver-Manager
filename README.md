@@ -50,7 +50,7 @@ Without VS Code, use the [devcontainer CLI](https://github.com/devcontainers/cli
 `devcontainer up --workspace-folder .`, then `docker exec -it syncai-ros2-rust bash -l`.
 
 The defaults in `params/driver_manager_params.yaml` are the real robot's addresses (receive on
-`192.168.1.103:50010`, send to `192.168.1.120:50051`). Without that NIC the bind fails and the node
+`192.168.1.103:40041`, send to `192.168.1.120:40020`). Without that NIC the bind fails and the node
 exits. When not connected to the robot, use loopback:
 
 ```bash
@@ -113,14 +113,16 @@ cargo test --target-dir /workspace/build/.clippy
 │   └── driver_manager_node/
 │       ├── mod.rs          # wiring: parameters → sockets → pub/sub/service → telemetry thread
 │       ├── parameters.rs   # velocity gains (dynamically settable), UDP addresses (read-only)
-│       ├── protocol.rs     # pure packet <-> struct functions; cargo test needs no ROS
-│       ├── session.rs      # UDP sockets
-│       ├── command.rs      # send commands to the controller, safety lock
-│       ├── telemetry.rs    # receive telemetry and publish it as ROS messages
+│       ├── protocol.rs     # pure: command lines, mode numbers, how a stop is cleared
+│       ├── protocol_text.rs # pure: the controller's text replies, parsed
+│       ├── commander.rs    # pure: decides the next line to send (goals, estop, unlock)
+│       ├── session.rs      # the one UDP socket
+│       ├── command.rs      # CommandLink (the only sender, a lock around the commander), safety lock
+│       ├── telemetry.rs    # receive replies, publish them as ROS messages, tick the commander
 │       ├── health.rs       # pure sensor bookkeeping: rates, statuses, the stdout table
 │       ├── monitor.rs      # lidar / camera subscriptions + the status-table thread
 │       ├── publishers.rs   # imu / motor_states (+ _low_rate) / battery_state / mode / safety_locked
-│       ├── subscriber.rs   # cmd_vel -> AXES
+│       ├── subscriber.rs   # cmd_vel -> vel
 │       └── service.rs      # set_motion_key / set_policy_mode / set_speed_scale / set_safety_lock
 │
 │   # Only for developing this repo on its own; SyncAI-Robot-Workspace does not use these
@@ -160,8 +162,9 @@ the Rust toolchain, `colcon-ros-cargo` and the rclrs dependencies.
 
 ## The syncai_driver_manager node
 
-The boundary between ROS 2 and the low-level controller (gait controller): ASCII commands go out
-over UDP and ASCII telemetry comes in over UDP. It is a Rust port of the C++ (rclcpp)
+The boundary between ROS 2 and the low-level controller (SyncAI-Device-MotorControl): text
+commands go out over UDP and the controller's text replies come back on the same socket (see
+"Controller: MotorControl" below). It is a Rust port of the C++ (rclcpp)
 `syncai_driver_manager` in SyncAI-Robot-Workspace, and **its external interface is deliberately
 identical**: the node name `driver_manager`, the executable `driver_manager_node`, parameter names,
 topics, message types, QoS and service names are all the same, except for the `safety_locked` topic
@@ -172,9 +175,9 @@ C++ README is authoritative.
 
 | Direction | Interface |
 | --- | --- |
-| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` stays at the telemetry rate, ~200 Hz), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version) |
-| Subscribes | `cmd_vel` (`geometry_msgs/Twist`) → `AXES vx vy wz`; dropped (nothing sent) while the safety lock is engaged. For the sensor monitor only (**Rust-only addition**, counted, never used): `livox/lidar` (`livox_ros_driver2/CustomMsg`), `livox/imu` (`sensor_msgs/Imu`), `image_raw/compressed` (`sensor_msgs/CompressedImage`), all best-effort |
-| Services | `set_motion_key`, `set_policy_mode`, `set_speed_scale`, `set_safety_lock` (`std_srvs/SetBool`: `true` engages the safety lock without sending any command, `false` releases it **and always sends `RESET_SAFETY`**, which clears the controller's own lock; **replaces the C++ version's `reset_safety`** (`std_srvs/Trigger`), so callers of `reset_safety` must switch) |
+| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` follows the controller's replies, which are 20 Hz themselves), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version) |
+| Subscribes | `cmd_vel` (`geometry_msgs/Twist`) → `vel vx vy wz`; dropped (nothing sent) while the safety lock is engaged, and held back during a motion-key sequence, a stop and an unlock. For the sensor monitor only (**Rust-only addition**, counted, never used): `livox/lidar` (`livox_ros_driver2/CustomMsg`), `livox/imu` (`sensor_msgs/Imu`), `image_raw/compressed` (`sensor_msgs/CompressedImage`), all best-effort |
+| Services | `set_motion_key`, `set_policy_mode`, `set_speed_scale`, `set_safety_lock` (`std_srvs/SetBool`: `true` engages the safety lock without sending any command, `false` releases it **and always asks the controller to clear its own stop** (`reset` or `resume`, by the stop's reason); **replaces the C++ version's `reset_safety`** (`std_srvs/Trigger`), so callers of `reset_safety` must switch) |
 | Parameters | `telemetry_recv_ip/port`, `command_target_ip/port` (read-only), `scale_fwd` / `scale_back` / `scale_left` / `scale_right` / `scale_turn_l` / `scale_turn_r` (>= 0, changeable at runtime with `ros2 param set` or `set_speed_scale`; never written back to the YAML), `monitor_report_period` / `monitor_telemetry_timeout` / `monitor_lidar_timeout` / `monitor_camera_timeout` / `monitor_command_idle` (seconds, read-only; see below) |
 
 ### Sensor status on stdout
@@ -186,7 +189,7 @@ glance:
 ```
 [Monitor] Sensor status (uptime 00:12:34)
   SENSOR     STATUS        RATE       AGE  DETAIL
-  telemetry  OK         19.5 Hz    0.02 s  from 192.168.1.120:50051, parse warnings 0 (total 0)
+  telemetry  OK         19.5 Hz    0.02 s  from 192.168.1.120:40020, parse warnings 0 (total 0)
   command    IDLE        0.0 Hz   12.30 s  sent 1234, failed 0, safety_lock off
   lidar      OK         10.0 Hz    0.05 s  points 19968, imu OK 200.0 Hz
   camera     STALE       0.0 Hz    3.21 s  last frame 98 KB
@@ -194,8 +197,8 @@ glance:
 
 | Row | Source | Statuses |
 | --- | --- | --- |
-| `telemetry` | datagrams on the telemetry socket | `NO DATA` (never), `OK`, `STALE` (none for `monitor_telemetry_timeout`) |
-| `command` | sends on the command socket | `IDLE` (nothing sent for `monitor_command_idle`: normal while nobody drives), `OK`, `ERROR` (a send failed within the last 2 s, e.g. ICMP port unreachable). UDP has no ack, so the controller can never be shown as down from this side |
+| `telemetry` | the controller's replies | `NO DATA` (never), `OK`, `STALE` (none for `monitor_telemetry_timeout`) |
+| `command` | sends to the controller | `IDLE` (nothing sent for `monitor_command_idle`: normal while nobody drives), `OK`, `ERROR` (a send failed within the last 2 s, e.g. ICMP port unreachable). UDP has no ack, so the controller can never be shown as down from this side |
 | `lidar` | `livox/lidar` and `livox/imu` | the worse of the two (they arrive on different UDP ports from the MID360): `NO DATA`, `OK`, `STALE` (`monitor_lidar_timeout`) |
 | `camera` | `image_raw/compressed` from `syncai_camera_feeder` | `NO DATA`, `OK`, `STALE` (`monitor_camera_timeout`) |
 
@@ -213,13 +216,17 @@ point CustomMsg at 10 Hz, a JPEG at 30 Hz): rclrs has no serialized subscription
 | --- | --- | --- |
 | `cmd_vel` | its own rclrs Worker | `cmd_vel_cb_group_` |
 | The four services | one shared Worker, run one at a time | `services_cb_group_` |
-| Telemetry receive | its own `std::thread`, outside the executor | same |
+| Receive replies, tick the commander | its own `std::thread`, outside the executor | same (receive only) |
 | Lidar / camera subscriptions | one rclrs Worker of their own | — (Rust-only) |
 | Status table | its own `std::thread` (`monitor`) | — (Rust-only) |
 
-Everything shared across workers / threads (velocity gains, the safety lock, the command socket) is
-thread-safe: the gains are ROS parameters, the safety lock is an `AtomicBool`, and the socket is an
-`Arc<UdpSocket>`.
+Everything shared across workers / threads is thread-safe: the gains are ROS parameters, the
+safety lock is an `AtomicBool`, and the one `Arc<UdpSocket>` is read by the telemetry thread and
+written only through `CommandLink`, a lock around the commander: cmd_vel, the services and the
+telemetry thread's 50 ms ticks all go through it, so datagrams leave in the order they were
+decided. The commander has no thread of its own: its repeats and timeouts run on the telemetry
+thread's ticks, while an intent's first datagram (an emergency stop included) leaves from the
+thread that asked.
 
 ### Differences from the C++ version
 
@@ -232,14 +239,12 @@ thread-safe: the gains are ROS parameters, the safety lock is an `AtomicBool`, a
 * **`reset_safety` is replaced by `set_safety_lock` (`std_srvs/SetBool`).** It can also engage the
   lock from outside (`true`, no lie-down command sent), not only release it (`false`). While the
   lock is engaged, cmd_vel is dropped as well, not only motion keys other than ESTOP.
-* **Releasing (`false`) always sends `RESET_SAFETY` to the controller**, whether or not this node's
-  lock was engaged. The controller keeps a lock of its own, engaged by ESTOP (key 4), damping
-  (key 3, `MODE R`), a lost-control judgement or a rejected StandUp output; while it holds, every
-  cycle is forced to damping, and over ROS UDP only `RESET_SAFETY` releases it — without it the
-  robot stayed in damping until the controller was restarted. After the reset the controller
-  waits for a stand command (key 0); it does not stand up by itself. On an unlocked controller the
-  command only zeroes the velocity it holds. This node does not yet read the controller's
-  `SAFETY_LOCKED` telemetry, so `safety_locked` still shows this node's lock only.
+* **Releasing (`false`) always asks the controller to clear its own stop**, whether or not this
+  node's lock was engaged: the controller stops by itself (emergency stop, a device fault, a low
+  battery). `resume` is sent for an operator or battery stop, `reset` for a hardware one, and
+  **one unlock sends one `reset`** (each makes the controller re-enable every motor). After it
+  the controller waits for a stand command (key 0). `safety_locked` shows this node's lock only;
+  the controller's stop shows as motion 3 in `mode`.
 * **Failed command sends are logged** (throttled to once a second); the C++ version discards the
   return value of `sendto()`.
 * **There is no SIGINT handler.** rclrs does not handle signals, so Ctrl-C / `ros2 launch` shutdown
@@ -254,11 +259,78 @@ thread-safe: the gains are ROS parameters, the safety lock is an `AtomicBool`, a
 cd /workspace/src/syncai_driver_manager && cargo test --target-dir /workspace/build/.clippy
 ```
 
-`protocol.rs` and `health.rs` are pure functions, so their unit tests need neither a ROS
-environment nor the robot. For end-to-end tests use loopback
+`protocol.rs`, `protocol_text.rs`, `commander.rs` and `health.rs` are pure, so their unit tests
+need neither a ROS environment nor the robot; the reply samples in `protocol_text.rs` were
+captured from the real controller. For end-to-end tests use loopback
 (`-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1` plus different ports) and a
 separate `ROS_DOMAIN_ID`, and **never send commands to `192.168.1.120`**: that is the real robot's
 controller.
+
+## Controller: MotorControl (text replies only)
+
+The node talks to SyncAI-Device-MotorControl through its text operator port and nothing else:
+commands are lines, and everything the node knows about the controller comes from the
+`key=value` replies it sends back (`kind=status` on change and once a second, `kind=state` 20
+times a second). Navigation-facing behaviour is meant to be what it was with `g2_deploy_rs`; the
+differences the node cannot hide are listed here. The controller needs no extra setting.
+
+**One socket.** It is bound to `telemetry_recv_ip:telemetry_recv_port` and connected to
+`command_target_ip:command_target_port`, so the kernel delivers nothing from any other address.
+The controller answers whoever sent it a datagram last: with nothing else to say for a second
+the node sends one empty line (a single newline), which the controller counts as "someone spoke"
+but not as an input.
+
+**Not together with the controller's web operator.** The two take the replies from each other
+(the web operator sends the same empty line once a second even with no page open). Measured with
+the previous two-source version of this node while its sensor stream was down: `mode` dropped
+from 21 Hz to 11 Hz with the web operator idle and to 3.5 Hz while it sent 10 commands a second,
+with the status unknown for seconds at a time. Driving from the web page and from ROS at once is
+not supported.
+
+**How a motion key becomes commands.** The old controller did everything in one line. This one
+treats each datagram as a new input and drops the previous input's one-shot requests, connects
+behaviors only through `stand`, and refuses to walk until the robot has finished standing (about
+3 s). So a key sets a goal, and every 50 ms (and on every reply) `commander.rs` compares the
+controller's status with it and sends the one line that moves it closer; the rule table is at
+the top of that file.
+
+* Key 0: `stand`, then the current policy's `rl_fcn` / `rl_him` every 250 ms until the controller
+  lets it in. Key 2 while walking: `stand`, then `rest`. Key 1 only from standing.
+* A goal is given up after 8 s, when the controller stops, or when its status is lost, with a
+  WARN that carries the controller's last refusal reason.
+* cmd_vel is not forwarded during a goal, an emergency stop, an unlock or a controller stop; a
+  cmd_vel that stops coming is followed by one zero velocity after 300 ms.
+* An emergency stop is sent at once from the calling thread, then every 50 ms until the
+  controller reports a stop (at most 1 s). It passes the safety lock and needs no status.
+* Without the controller's status (none heard for 2.5 s; it is repeated once a second) `mode`
+  reports motion 8 and motion keys are not sent (WARN); an emergency stop and cmd_vel still go
+  out, and an unlock sends `reset` once and `resume` once.
+
+**What is different from `g2_deploy_rs`.**
+
+| Interface | Before | Now |
+|---|---|---|
+| `imu`, `motor_states`, `mode` rate | ~200 Hz | ~20 Hz (the rate of the controller's text replies) |
+| `set_motion_key "3"` (damping) | sent | fails, nothing sent: the controller has no damping behavior |
+| `set_motion_key "5"` (MPC / LMA) | sent | fails, nothing sent, until the controller has LMA |
+| `set_motion_key "4"` (estop) | damping | the controller lies the robot down compliantly |
+| `set_policy_mode` while walking | switched in place | the robot stops, stands, then walks with the new policy (a few seconds) |
+| `set_policy_mode 4` (IsaacSim) | its own policy | walks with PPO (`rl_fcn`), as any number other than 1 |
+| `mode` motion state | 2 while lying down, then 3 for 3 s, then 8 | 8 almost at once (2 may not show at all); no 9 or 10 |
+| lateral speed | clamped to 0.4 m/s by the controller | clamped to 0.4 m/s here (the controller would allow 0.6) |
+| yaw rate in policy 1 (HIMLoco) | up to 2.5 rad/s | up to 1.0 rad/s (the controller's limit) |
+| `MotorState.error` | always 0 | the controller's fault cause for that joint: 1 over temperature, 2 over current, 3 over voltage, 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other |
+| `battery_state` | every BMS packet; mean of two thermistors; 8 cells | once a second while the controller says the BMS is usable; the hottest point; no cell list |
+| `telemetry_recv_port` / `command_target_port` | 50010 / 50051 | 40041 / 40020 |
+| idle traffic | nothing sent unless commanded | one empty line a second |
+
+**Expected in the controller's log.** While the robot stands up (about 3 s) this node asks for
+the locomotion behavior every 250 ms and the controller refuses each time, logging one WARN per
+ask: about 12 lines per stand-up. That is the sequence working, not a fault.
+
+**Known gap: 2.5 s to notice a silent controller.** The status line is only guaranteed once a
+second, so the node trusts the last one for 2.5 s. A motion key pressed in that window acts on a
+stale status; the controller remains the last gate for what it accepts.
 
 ## Code highlights
 

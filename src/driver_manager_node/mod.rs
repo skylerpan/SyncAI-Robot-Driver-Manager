@@ -1,8 +1,10 @@
 mod command;
+mod commander;
 mod health;
 mod monitor;
 mod parameters;
 mod protocol;
+mod protocol_text;
 mod publishers;
 mod service;
 mod session;
@@ -14,20 +16,19 @@ use std::sync::Arc;
 
 use rclrs::*;
 
-use command::{CommandLink, SafetyLock};
+use command::{CommandLink, PolicyMode, SafetyLock};
 use health::SensorHealth;
 use monitor::{MonitorWorker, SensorSubscriptions};
 use parameters::{MonitorConfig, UdpConfig, VelocityScale};
 use publishers::Publishers;
 use service::{ServiceContext, Services};
-use session::UdpSession;
 use subscriber::{CmdVelContext, Subscribers};
-use telemetry::TelemetryWorker;
+use telemetry::{TelemetryContext, TelemetryWorker};
 
 /// The boundary between ROS 2 and the gait controller: nothing below this node is ROS.
 ///
-/// Both UDP sockets are opened during construction; if either fails an error is returned, so
-/// the node never comes up half-connected.
+/// The UDP socket is opened during construction; if that fails an error is returned, so the
+/// node never comes up half-connected.
 ///
 /// Threading (mirrors the callback groups of the C++ version):
 ///
@@ -35,13 +36,14 @@ use telemetry::TelemetryWorker;
 /// |-------------------|---------------------------------------------------------------|
 /// | cmd_vel           | Its own rclrs Worker (its own thread)                         |
 /// | The four services | One shared Worker: serialized, but concurrent with cmd_vel    |
-/// | Telemetry receive | Its own std::thread, entirely outside the executor            |
+/// | Telemetry receive | Its own std::thread, outside the executor; ticks the commander |
 /// | Lidar / camera    | One Worker, only counting messages for the monitor            |
 /// | Status table      | Its own std::thread (`monitor`), reading `SensorHealth`       |
 ///
-/// `SensorHealth` is the one piece of state all of them share: the telemetry thread, the
-/// command link (from cmd_vel and the services) and the sensor worker write it, and the monitor
-/// thread reads it to print the stdout status table.
+/// `SensorHealth` is shared by all of them: the telemetry thread, the command link and the
+/// sensor worker write it, and the monitor thread reads it to print the stdout status table.
+/// The `CommandLink` (one lock around the commander) is the only thing that sends to the
+/// controller; cmd_vel, the services and the telemetry thread's ticks all go through it.
 pub struct DriverManagerNode {
     // Fields drop in declaration order. The monitor and telemetry threads go first so they are
     // joined (and the telemetry socket and publishers closed) before the workers and node
@@ -65,17 +67,17 @@ impl DriverManagerNode {
         let monitor_config = MonitorConfig::declare(&node)?;
         let health = Arc::new(SensorHealth::default());
 
-        let telemetry_session = UdpSession::listen(udp_config.telemetry_addr()?)
-            .map_err(|e| format!("failed to open UDP telemetry socket: {e}"))?;
-        let command_addr = udp_config.command_addr()?;
-        let command_session = UdpSession::connect(command_addr)
-            .map_err(|e| format!("failed to open UDP command socket: {e}"))?;
+        // One socket: commands leave from the address the controller's replies come back to
+        let (telemetry_addr, command_addr) =
+            (udp_config.telemetry_addr()?, udp_config.command_addr()?);
+        let socket = Arc::new(
+            session::open(telemetry_addr, command_addr)
+                .map_err(|e| format!("failed to open the UDP socket: {e}"))?,
+        );
 
         log_info!(
             node.logger(),
-            "[DriverManagerNode] Telemetry on {}, command to {}",
-            telemetry_session.local_addr,
-            command_addr,
+            "[DriverManagerNode] Replies on {telemetry_addr}, command to {command_addr}",
         );
         log_info!(
             node.logger(),
@@ -88,9 +90,11 @@ impl DriverManagerNode {
             velocity_scale.angular_right.get(),
         );
 
+        let policy = Arc::new(PolicyMode::default());
         let command = Arc::new(CommandLink::new(
-            command_session,
+            Arc::clone(&socket),
             Arc::clone(&health),
+            Arc::clone(&policy),
             node.logger().clone(),
         ));
         let safety = Arc::new(SafetyLock::new(
@@ -111,17 +115,22 @@ impl DriverManagerNode {
             ServiceContext {
                 velocity_scale: Arc::clone(&velocity_scale),
                 command: Arc::clone(&command),
+                policy: Arc::clone(&policy),
                 safety: Arc::clone(&safety),
                 logger: node.logger().clone(),
             },
         )?;
 
         let telemetry = TelemetryWorker::spawn(
-            telemetry_session,
-            Publishers::create(&node)?,
-            Arc::clone(&health),
-            node.get_clock(),
-            node.logger().clone(),
+            socket,
+            TelemetryContext {
+                publishers: Publishers::create(&node)?,
+                health: Arc::clone(&health),
+                command,
+                policy,
+                clock: node.get_clock(),
+                logger: node.logger().clone(),
+            },
         )?;
 
         let sensor_subscriptions = SensorSubscriptions::create(&node, Arc::clone(&health))?;

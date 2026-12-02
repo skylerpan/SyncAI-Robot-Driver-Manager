@@ -36,7 +36,7 @@ impl VelocityScale {
                     upper: None,
                     step: None,
                 })
-                .description("cmd_vel -> AXES velocity correction gain, >= 0.0")
+                .description("cmd_vel velocity correction gain, >= 0.0")
                 .mandatory()
         };
 
@@ -96,12 +96,12 @@ impl UdpConfig {
             telemetry_recv_ip: ip(
                 "telemetry_recv_ip",
                 "0.0.0.0",
-                "local interface address to receive telemetry on",
+                "local interface address the controller's replies come back to",
             )?,
             telemetry_recv_port: port(
                 "telemetry_recv_port",
-                50012,
-                "local port to receive telemetry on",
+                40041,
+                "local port commands leave from and the controller's replies come back to",
             )?,
             command_target_ip: ip(
                 "command_target_ip",
@@ -110,8 +110,8 @@ impl UdpConfig {
             )?,
             command_target_port: port(
                 "command_target_port",
-                50051,
-                "controller port to send command to",
+                40020,
+                "the controller's text operator port",
             )?,
         })
     }

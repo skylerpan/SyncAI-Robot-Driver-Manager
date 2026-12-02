@@ -16,14 +16,14 @@ use super::health::SensorHealth;
 use super::protocol::{
     self, Arrival, BatteryReading, ChargeState, ImuReading, JOINT_NAMES, JointReading, NUM_DOF,
 };
-use super::publishers::Publishers;
-use super::sensor_stream::{
+use super::protocol_stream::{
     self, Battery, DecodeError, Frame, HELLO_LEN, Health, HelloReply, Imu, JointFault, JointFaults,
     JointTemps, Joints, Kind, MAX_JOINTS, MAX_PACKS, Pack, Request, State, Value, decode_frame,
     decode_hello_reply, encode_hello,
 };
+use super::protocol_text::{self, Reply, StateLine, StatusUpdate};
+use super::publishers::Publishers;
 use super::session::UdpSession;
-use super::text_reply::{self, Reply, StateLine, StatusUpdate};
 
 // Sleeps in the kernel's recv while idle, but wakes this often to look at the controller's
 // text replies (which arrive on the other socket, 20 a second) and to check `running`.
@@ -118,7 +118,7 @@ impl Link {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<Received, DecodeError> {
-        Ok(match sensor_stream::peek(bytes)?.kind {
+        Ok(match protocol_stream::peek(bytes)?.kind {
             Kind::Hello => Received::Dropped(Dropped::NotForUs),
             Kind::HelloReply => self.confirm(decode_hello_reply(bytes)?),
             Kind::Data => self.accept(decode_frame(bytes)?),
@@ -379,7 +379,7 @@ impl Intake {
     /// in, so the text picture is current the moment the stream stops; published only while
     /// the text replies are the source.
     fn on_reply(&mut self, text: &str, now: Instant) -> Vec<Effect> {
-        let Some(frame) = self.text.absorb(text_reply::parse(text), now) else {
+        let Some(frame) = self.text.absorb(protocol_text::parse(text), now) else {
             return Vec::new();
         };
         let mut effects = self.refresh(now);
@@ -818,7 +818,7 @@ fn is_timeout(e: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sensor_stream::{Name, decode_hello, encode_frame, encode_hello_reply};
+    use super::super::protocol_stream::{Name, decode_hello, encode_frame, encode_hello_reply};
     use super::*;
 
     const SESSION: u64 = 0xabc;
@@ -872,7 +872,7 @@ mod tests {
         let first = decode_hello(&link.hello()).unwrap();
         let second = decode_hello(&link.hello()).unwrap();
         assert_eq!((first.nonce, second.nonce), (101, 102));
-        assert_eq!(first.major, sensor_stream::VERSION_MAJOR);
+        assert_eq!(first.major, protocol_stream::VERSION_MAJOR);
     }
 
     #[test]
@@ -1032,8 +1032,10 @@ mod tests {
 
     // ---- the controller's text replies as a second source ----
 
-    use super::super::sensor_stream::Stop;
-    use super::super::text_reply::samples::{REQUEST_DONE, STATE, STATUS_STOPPED, STATUS_WALKING};
+    use super::super::protocol_stream::Stop;
+    use super::super::protocol_text::samples::{
+        REQUEST_DONE, STATE, STATUS_STOPPED, STATUS_WALKING,
+    };
 
     /// A values line with every part filled in: temperatures, two faults, a battery.
     const STATE_FULL: &str = "kind=state seq=7 age_ms=0 rpy=0.1,0.2,0.3 omega=1,2,3 \
@@ -1074,7 +1076,7 @@ mod tests {
         let mut view = TextView::default();
         let mut last = None;
         for line in lines {
-            last = view.absorb(text_reply::parse(line), now);
+            last = view.absorb(protocol_text::parse(line), now);
         }
         (view, last)
     }
@@ -1090,7 +1092,7 @@ mod tests {
         assert_eq!(state.request, None);
 
         let mut both = status_only;
-        let frame = both.absorb(text_reply::parse(REQUEST_DONE), now + ms(40));
+        let frame = both.absorb(protocol_text::parse(REQUEST_DONE), now + ms(40));
         // As old as the older of the two
         assert_eq!(both.at(), Some(now));
         let state = frame.unwrap().state.unwrap();
@@ -1528,7 +1530,7 @@ mod tests {
             }
             while let Ok(n) = text.recv(&mut buf) {
                 let line = std::str::from_utf8(&buf[..n]).unwrap();
-                let reply = text_reply::parse(line);
+                let reply = protocol_text::parse(line);
                 let values = matches!(reply, Reply::State(_));
                 let frame = view.absorb(reply, Instant::now());
                 if let (true, Some(frame)) = (values, frame) {

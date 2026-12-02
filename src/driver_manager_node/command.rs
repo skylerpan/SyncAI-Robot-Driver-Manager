@@ -6,7 +6,7 @@ use rclrs::*;
 use ros_env::std_msgs::msg::Bool;
 
 use super::commander::{Input, Intent, Motion};
-use super::sensor_stream::State;
+use super::protocol_stream::State;
 
 /// Hands intents, and the controller's state, to the commander thread, which is the only
 /// thing that sends to the controller (see `commander.rs`).

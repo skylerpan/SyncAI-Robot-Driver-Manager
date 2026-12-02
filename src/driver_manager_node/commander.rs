@@ -42,7 +42,7 @@ use super::health::SensorHealth;
 use super::protocol::{
     self, Behavior, Clearing, ESTOP_LINE, RESET_LINE, RESUME_LINE, clearing_for, is_locomotion,
 };
-use super::sensor_stream::{Outcome, State, Stop};
+use super::protocol_stream::{Outcome, State, Stop};
 use super::session::UdpSession;
 
 /// How often the thread wakes when nothing arrives; also how often an unconfirmed request is

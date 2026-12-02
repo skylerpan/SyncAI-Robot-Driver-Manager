@@ -16,7 +16,7 @@
 //! Pure and total: any text gives a [`Reply`], never a panic. A name this file does not know
 //! (a new stop reason, a new request state) is reported as unknown, not guessed.
 
-use super::sensor_stream::{Health, MAX_JOINTS, Name, Outcome, Request, Stop, Value, value};
+use super::protocol_stream::{Health, MAX_JOINTS, Name, Outcome, Request, Stop, Value, value};
 
 /// One datagram's worth of reply.
 #[derive(Debug, Clone, PartialEq)]

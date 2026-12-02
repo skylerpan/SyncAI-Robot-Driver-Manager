@@ -8,14 +8,14 @@
 //!   `rl_him`), `estop`, `resume`, `reset`. Each datagram is a new input to the controller: a
 //!   behavior line or `resume` / `reset` is a one-shot request that belongs to its datagram,
 //!   while the velocity and the estop level stay until changed.
-//! * Telemetry (in) is the binary sensor stream; its wire format is `sensor_stream.rs`. This
+//! * Telemetry (in) is the binary sensor stream; its wire format is `protocol_stream.rs`. This
 //!   file turns a decoded frame into the values the ROS messages carry.
 //!
 //! Glossary: the navigation side says *motion key* ("0".."5") and *policy* (a number); the
 //! controller says *behavior* (a name). `mode` reports the old controller's *motion state*
 //! numbers, which this file derives from the controller's state.
 
-use super::sensor_stream::{
+use super::protocol_stream::{
     Battery, Health, Imu, JointFaults, JointTemps, Joints, State, Stop, Value,
 };
 
@@ -366,7 +366,7 @@ pub fn quaternion_from_rpy([roll, pitch, yaw]: [f32; 3]) -> [f32; 4] {
 pub mod testing {
     //! Builders for the controller state other modules' tests feed in.
 
-    use super::super::sensor_stream::{Name, Outcome, Request, State, Stop};
+    use super::super::protocol_stream::{Name, Outcome, Request, State, Stop};
 
     pub fn name(text: &str) -> Name {
         Name::new(text).unwrap()
@@ -403,7 +403,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sensor_stream::{Flow, JointFault, MAX_JOINTS, MAX_PACKS, Pack, value};
+    use super::super::protocol_stream::{Flow, JointFault, MAX_JOINTS, MAX_PACKS, Pack, value};
     use super::testing::{name, running, stopped};
     use super::*;
 
@@ -421,9 +421,9 @@ mod tests {
     #[test]
     fn the_wire_format_file_is_the_controller_s_copy() {
         // The controller repo pins the same checksum on its original
-        // (src/operator/transport/sensor_stream.rs tests). Red here means sensor_stream.rs was
+        // (src/operator/transport/sensor_stream.rs tests). Red here means protocol_stream.rs was
         // edited in this repo, or copied again without updating the checksum on both sides.
-        let copy = include_str!("sensor_stream.rs");
+        let copy = include_str!("protocol_stream.rs");
         assert_eq!(fnv1a(copy.as_bytes()), 0x51eb550681cd865b);
     }
 

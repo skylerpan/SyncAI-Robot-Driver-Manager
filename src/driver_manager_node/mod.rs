@@ -5,18 +5,18 @@ mod health;
 mod monitor;
 mod parameters;
 mod protocol;
-mod publishers;
 // A byte-for-byte copy of the controller repo's crates/protocols/sensor_stream/src/lib.rs (the
 // wire format's definition): never edit it here, copy it again. That is why it keeps its own
 // formatting, and why its controller-side half (encoding frames, answering hellos) is unused.
 #[rustfmt::skip]
 #[cfg_attr(not(test), expect(dead_code, reason = "the controller-side half of the shared file"))]
-mod sensor_stream;
+mod protocol_stream;
+mod protocol_text;
+mod publishers;
 mod service;
 mod session;
 mod subscriber;
 mod telemetry;
-mod text_reply;
 
 use std::error::Error;
 use std::sync::Arc;

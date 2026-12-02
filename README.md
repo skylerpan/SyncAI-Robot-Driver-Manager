@@ -310,6 +310,7 @@ the top of that file.
 | Interface | Before | Now |
 |---|---|---|
 | `imu`, `motor_states`, `mode` rate | ~200 Hz | ~20 Hz (the rate of the controller's text replies) |
+| a values line too long for one datagram | did not happen | the controller cuts it between fields and each part is read on its own: `imu` is published only from the part with the attitude and `motor_states` only from the part with the positions, **with 0 for any velocity, torque, temperature or fault code that went into another part** (also 0 for angular rate / acceleration). Not seen in simulation (a line is about 700 bytes, the limit about 1500); not measured on the robot |
 | `set_motion_key "3"` (damping) | sent | fails, nothing sent: the controller has no damping behavior |
 | `set_motion_key "5"` (MPC / LMA) | sent | fails, nothing sent, until the controller has LMA |
 | `set_motion_key "4"` (estop) | damping | the controller lies the robot down compliantly |

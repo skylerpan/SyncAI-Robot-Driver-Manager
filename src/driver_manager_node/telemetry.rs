@@ -218,8 +218,7 @@ impl TelemetryLoop {
         if self.status.imu_ok == Some(true) && s.has_imu() {
             let msg = IMUState {
                 timestamp: self.timestamp_ns(),
-                // Telemetry carries no quaternion, so derive it from RPY; identity when there
-                // is no rpy list
+                // Telemetry carries no quaternion, so derive it from RPY (has_imu: it is there)
                 quaternion: s
                     .rpy
                     .map_or([1.0, 0.0, 0.0, 0.0], protocol::quaternion_from_rpy),

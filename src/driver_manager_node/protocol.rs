@@ -168,18 +168,18 @@ pub struct Sections {
 }
 
 impl Sections {
-    /// Publish IMUState if any IMU list is present; missing fields are zeroed
+    /// Publish IMUState only when the attitude is present; other missing fields are zeroed.
+    // Unlike the old controller's sections, a long line is cut between fields into several
+    // datagrams that each say `kind=state`: a part without `rpy` must not become a message
+    // with a made-up attitude.
     pub fn has_imu(&self) -> bool {
-        self.rpy.is_some() || self.acc.is_some() || self.omega.is_some()
+        self.rpy.is_some()
     }
 
-    /// Publish MotorStates if any joint list is present; missing fields are zeroed
+    /// Publish MotorStates only when the positions are present, for the same reason; other
+    /// missing fields are zeroed.
     pub fn has_joints(&self) -> bool {
         self.joint_pos.is_some()
-            || self.joint_vel.is_some()
-            || self.joint_tau.is_some()
-            || self.joint_temp.is_some()
-            || self.joint_err.is_some()
     }
 }
 
@@ -668,6 +668,22 @@ mod tests {
                 battery.temperature
             ),
             (Some(87.5), Some(50.1), Some(-3.2), Some(31.0))
+        );
+    }
+
+    #[test]
+    fn a_state_line_cut_into_datagrams_publishes_nothing_from_a_part_without_its_main_list() {
+        // The controller cuts a long line between fields and every part says kind=state
+        let whole = sections_of(STATE);
+        assert!(whole.has_imu() && whole.has_joints());
+        let tail = sections_of("kind=state acc=0,0,9.8 fault=0,0,0,0,0,0,0,0,0,0,0,0 soc=80");
+        assert!(
+            !tail.has_imu(),
+            "no attitude: an imu message would be made up"
+        );
+        assert!(
+            !tail.has_joints(),
+            "no positions: 12 joints at 0 would be made up"
         );
     }
 

@@ -321,8 +321,27 @@ the top of that file.
 | yaw rate in policy 1 (HIMLoco) | up to 2.5 rad/s | up to 1.0 rad/s (the controller's limit) |
 | `MotorState.error` | always 0 | the controller's fault cause for that joint: 1 over temperature, 2 over current, 3 over voltage, 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other |
 | `battery_state` | every BMS packet; mean of two thermistors; 8 cells | once a second while the controller says the BMS is usable; the hottest point; no cell list |
+| `imu` / `motor_states` precision | raw floats | what the text line prints: rpy, omega, q, dq to 4 decimals, acc to 3, tau to 2 |
+| `set_motion_key` 0 / 1 / 2 while the controller is stopped or its status is unknown | sent | answers `success: true` as before, but nothing is sent; a WARN says why |
 | `telemetry_recv_port` / `command_target_port` | 50010 / 50051 | 40041 / 40020 |
 | idle traffic | nothing sent unless commanded | one empty line a second |
+
+**Unlocking (`set_safety_lock false`), in detail.**
+
+* One unlock sends at most one `reset`. `resume` is repeated every 50 ms for up to 1 s.
+* If the stop reason changes during an unlock, the unlock follows it: a `reset` that uncovers an
+  operator stop goes on with `resume`, and a `resume` that uncovers a hardware stop sends the
+  unlock's one `reset`. (The two-source version of this node did not send that `reset` by
+  itself; whether it should is an open decision, noted here so it is not taken as settled.)
+* The `reset` is a single datagram. If it is lost, or the socket refuses it because the
+  controller's port was unreachable a moment before (a connected UDP socket reports that on the
+  next send), the unlock does nothing and a WARN follows a second later: ask again.
+* An unlock that arrives right after an emergency stop, before the controller's status shows
+  the stop (about one status period), finds the controller "running" and sends nothing, and it
+  also ends the emergency stop's repeats. The controller is stopped all the same: unlock again.
+* An unlock forgets a cmd_vel that was being forwarded without sending its zero; if cmd_vel
+  stops at that very moment the controller's own 500 ms timeout ends it instead of this node's
+  300 ms.
 
 **Expected in the controller's log.** While the robot stands up (about 3 s) this node asks for
 the locomotion behavior every 250 ms and the controller refuses each time, logging one WARN per

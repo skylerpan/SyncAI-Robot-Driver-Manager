@@ -39,9 +39,11 @@ use telemetry::TelemetryWorker;
 /// | Lidar / camera    | One Worker, only counting messages for the monitor            |
 /// | Status table      | Its own std::thread (`monitor`), reading `SensorHealth`       |
 ///
-/// `SensorHealth` is the one piece of state all of them share: the telemetry thread, the
-/// command link (from cmd_vel and the services) and the sensor worker write it, and the monitor
-/// thread reads it to print the stdout status table.
+/// `SensorHealth` is shared by all of them: the telemetry thread, the command link (from
+/// cmd_vel and the services) and the sensor worker write it, and the monitor thread reads it to
+/// print the stdout status table. The `CommandLink` (one lock around the commander) is the only
+/// thing that sends to the controller; cmd_vel, the services and the telemetry thread's ticks
+/// all go through it.
 pub struct DriverManagerNode {
     // Fields drop in declaration order. The monitor and telemetry threads go first so they are
     // joined (and the telemetry socket and publishers closed) before the workers and node

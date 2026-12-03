@@ -39,7 +39,7 @@ const BATTERY_PERIOD: Duration = Duration::from_secs(1);
 
 /// Handle to the telemetry receive thread. The thread owns the telemetry socket and the
 /// publishers, and ticks the commander; dropping the handle stops the thread and joins it,
-/// which also closes the socket.
+/// which also closes its handle on the socket (the `CommandLink` holds the other one).
 pub struct TelemetryWorker {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,

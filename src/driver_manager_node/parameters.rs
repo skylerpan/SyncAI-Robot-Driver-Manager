@@ -36,7 +36,7 @@ impl VelocityScale {
                     upper: None,
                     step: None,
                 })
-                .description("cmd_vel -> AXES velocity correction gain, >= 0.0")
+                .description("cmd_vel velocity correction gain, >= 0.0")
                 .mandatory()
         };
 

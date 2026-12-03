@@ -328,10 +328,11 @@ table is on `Commander`.
 **Unlocking (`set_safety_lock false`), in detail.**
 
 * One unlock sends at most one `reset`. `resume` is repeated every 50 ms for up to 1 s.
-* If the stop reason changes during an unlock, the unlock follows it: a `reset` that uncovers an
-  operator stop goes on with `resume`, and a `resume` that uncovers a hardware stop sends the
-  unlock's one `reset`. (The two-source version of this node did not send that `reset` by
-  itself; whether it should is an open decision, noted here so it is not taken as settled.)
+* If the stop reason changes during an unlock: a `reset` that uncovers an operator stop goes on
+  with `resume`, but a `resume` that uncovers a hardware stop sends no `reset`; the WARN a second
+  later says the controller is still stopped after `resume`, and the person unlocks again (that
+  unlock starts from the hardware stop and sends its one `reset`). Decided 2026-12-03, the same
+  as the two-source version of this node.
 * The `reset` is a single datagram. If it is lost, or the socket refuses it because the
   controller's port was unreachable a moment before (a connected UDP socket reports that on the
   next send), the unlock does nothing and a WARN follows a second later: ask again.

@@ -274,7 +274,8 @@ enum Goal {
 /// * An unlock sends `resume` (repeated) or `reset` depending on why the controller stopped.
 ///   `reset` is sent **once per unlock**: each one makes the controller clear and re-enable
 ///   every motor, so repeating it "until it works" hammers the motors while a fault is still
-///   there. If the datagram is lost the person asks again.
+///   there. If the datagram is lost the person asks again. A `reset` that uncovers an operator
+///   stop goes on with `resume`; a `resume` that uncovers a hardware stop is only reported.
 /// * With nothing else to say for [`LISTEN_QUIET`], an empty line keeps the replies coming.
 ///
 /// Pure: time comes in as an argument and [`Output`] says what to send and what to log.
@@ -451,8 +452,12 @@ impl Commander {
                     ));
                 }
             }
-            Clearing::Resume => return self.repeat(RESUME_LINE, REPEAT, now),
-            Clearing::Reset | Clearing::Blind if !self.reset_sent => {
+            Clearing::Resume => {
+                self.resume_sent = true;
+                return self.repeat(RESUME_LINE, REPEAT, now);
+            }
+            // Only before any `resume`: a hardware stop that shows after it is reported, not reset
+            Clearing::Reset | Clearing::Blind if !self.reset_sent && !self.resume_sent => {
                 self.reset_sent = true;
                 self.ask_at = Some(now + BLIND_GAP);
                 return Some(RESET_LINE.into());
@@ -905,6 +910,31 @@ mod commander_tests {
             Some(RESUME_LINE)
         );
         assert_eq!(c.tick(running("rest"), 0, t0 + ms(150)), Output::default());
+    }
+
+    #[test]
+    fn a_resume_that_uncovers_a_hardware_stop_sends_no_reset() {
+        let t0 = Instant::now();
+        let mut c = commander(state("rest", None, "operator"), t0);
+        assert_eq!(
+            c.intend(Intent::Unlock, 0, t0).line.as_deref(),
+            Some(RESUME_LINE)
+        );
+        let stopped = state("rest", None, "hardware");
+        for t in (50..1000).step_by(50) {
+            assert_eq!(
+                c.tick(stopped.clone(), 0, t0 + ms(t)),
+                Output::default(),
+                "{t} ms"
+            );
+        }
+        let out = c.tick(stopped.clone(), 0, t0 + CLEAR_DEADLINE);
+        assert_eq!(out.line.as_deref(), Some(LISTEN_LINE));
+        assert_eq!(
+            out.warning.as_deref(),
+            Some("The controller is still stopped after resume (hardware)")
+        );
+        assert_eq!(c.tick(stopped, 0, t0 + ms(1100)), Output::default(), "over");
     }
 
     #[test]

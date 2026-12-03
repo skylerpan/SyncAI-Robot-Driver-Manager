@@ -100,7 +100,7 @@ impl UdpConfig {
             )?,
             telemetry_recv_port: port(
                 "telemetry_recv_port",
-                50012,
+                40041,
                 "local port to receive telemetry on",
             )?,
             command_target_ip: ip(
@@ -110,7 +110,7 @@ impl UdpConfig {
             )?,
             command_target_port: port(
                 "command_target_port",
-                50051,
+                40020,
                 "controller port to send command to",
             )?,
         })

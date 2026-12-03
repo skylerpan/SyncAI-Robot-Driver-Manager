@@ -44,25 +44,26 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 
 ## Real-robot safety (important)
 
-- This machine is connected to the real robot: the controller is at `192.168.1.120:50051`, and
-  telemetry is sent to `192.168.1.103:50010`. Other containers such as `robot01` are running ROS
+- This machine is connected to the real robot: the controller (SyncAI-Device-MotorControl) is at
+  `192.168.1.120:40020`, and this node binds `192.168.1.103:40041`. Other containers such as `robot01` are running ROS
   next to it (domain 1).
 - When testing, **never send commands to `192.168.1.120`** (cmd_vel / set_motion_key make the robot
   move). Use loopback: `-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1`, change
   the ports, and `export ROS_DOMAIN_ID=77` (not 1 or 2).
-- Only *listening* on 50010 to check whether the controller is sending telemetry is safe, but only
-  one program can bind it at a time.
+- There is nothing to listen to passively: the controller only answers whoever sent it a datagram
+  last, and an empty line (a single newline) is enough to become that sender without commanding
+  anything.
 
 ## Architecture (`src/driver_manager_node/`)
 
 | File | Responsibility |
 | --- | --- |
-| `mod.rs` | Wiring: parameters → two UDP sockets → workers / services / telemetry thread |
-| `protocol.rs` | **Pure functions** for packet <-> struct; no sockets / Node / ROS message types; its unit tests live here |
+| `mod.rs` | Wiring: parameters → one UDP socket → workers / services / telemetry thread |
+| `protocol.rs` | **Pure**: command lines, the controller's `key=value` replies parsed (status, values, refusals), the `mode` motion numbers, how each stop reason is cleared; unit tested against samples captured from the real controller |
 | `parameters.rs` | Velocity gains (`MandatoryParameter`, >= 0), UDP addresses (`ReadOnlyParameter`) |
-| `session.rs` | UDP sockets (telemetry `listen`, command `connect`) |
-| `command.rs` | `CommandLink` (sends ASCII commands), `SafetyLock` (no automatic trigger yet; `set_safety_lock` engages / releases it, and its release also sends the controller `RESET_SAFETY`) |
-| `telemetry.rs` | `std::thread` that receives packets, parses them and publishes ROS messages |
+| `session.rs` | The one UDP socket (bound to the reply address, connected to the controller), a handle for receiving and one for sending |
+| `command.rs` | `CommandLink` (the only sender: a lock around the commander; keeps the policy), `Commander` (**pure**: the rule that turns intents and the controller's status into the next line to send; its doc holds the rule table, each rule has a test), `SafetyLock` (no automatic trigger yet; `set_safety_lock` engages / releases it, and its release also asks the commander to clear the controller's stop) |
+| `telemetry.rs` | `std::thread` that receives replies, publishes ROS messages and ticks the commander every 50 ms |
 | `health.rs` | **Pure** sensor bookkeeping (`SensorHealth`: rates, statuses, the stdout table); unit tested |
 | `monitor.rs` | Lidar / camera subscriptions (counted only) and the `monitor` thread that prints the table |
 | `publishers.rs` / `subscriber.rs` / `service.rs` | ROS interfaces |
@@ -70,8 +71,9 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 Threads: `cmd_vel` has one rclrs Worker, and the four services share one Worker (equivalent to the
 C++ version's two MutuallyExclusive callback groups; the two workers run in parallel). Telemetry has
 its own `std::thread`. The lidar / camera subscriptions have a third Worker, and the status table
-its own `std::thread`; all of them write or read the shared `Arc<SensorHealth>`. New packet parsing
-logic goes in `protocol.rs`, with unit tests.
+its own `std::thread`; all of them write or read the shared `Arc<SensorHealth>`. New parsing goes
+in `protocol.rs` and new sending rules in the `Commander` (`command.rs`), both with unit tests.
+One unlock sends one `reset`: never make it repeat (see the doc of `Commander`).
 
 ## rclrs pitfalls (all hit in practice)
 

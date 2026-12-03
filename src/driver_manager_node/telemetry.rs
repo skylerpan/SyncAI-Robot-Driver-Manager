@@ -12,23 +12,34 @@ use ros_env::sensor_msgs::msg::BatteryState;
 use ros_env::std_msgs::msg::{Header, Int32MultiArray};
 use ros_env::syncai_common::msg::{IMUState, MotorState, MotorStates};
 
+use super::command::CommandLink;
 use super::health::SensorHealth;
-use super::protocol::{self, Battery, ChargeState, JOINT_NAMES, NUM_DOF, Sections, Telemetry};
+use super::protocol::{
+    self, Battery, ChargeState, JOINT_NAMES, NUM_DOF, Sections, Status, Telemetry,
+};
 use super::publishers::Publishers;
 use super::session::UdpSession;
 
-// Sleeps in the kernel's recv while idle, but wakes every 100 ms to check `running`
-const RECV_TIMEOUT: Duration = Duration::from_millis(100);
+// Sleeps in the kernel's recv while idle, but wakes every 50 ms to tick the commander (its
+// repeats and timeouts) and to check `running`
+const RECV_TIMEOUT: Duration = Duration::from_millis(50);
 const LOG_THROTTLE: Duration = Duration::from_secs(1);
-// motor_states arrives at the controller's telemetry rate, ~200 Hz, and every subscriber pays
-// for each message: syncai_robot_state folds it into a 1 Hz RobotState and the backend into a
-// joint pose for the console's 3D model, so both deserialised ~200 messages a second to keep
-// one. motor_states_low_rate carries every telemetry joint section that falls due on this
-// period (20 Hz) for them; motor_states itself keeps the full rate for anything that needs it.
+// The controller repeats its status once a second when nothing changes. After this long
+// without one the status is no longer trusted: `mode` reports motion 8 and motion keys are
+// not sent.
+const STATUS_TIMEOUT: Duration = Duration::from_millis(2500);
+// motor_states arrives at the controller's telemetry rate and every subscriber pays for each
+// message: syncai_robot_state folds it into a 1 Hz RobotState and the backend into a joint
+// pose for the console's 3D model. motor_states_low_rate carries every telemetry joint section
+// that falls due on this period (20 Hz) for them. The controller's text replies are 20 Hz
+// themselves, so today the two topics carry the same messages; the name and the limit stay
+// for the subscribers.
 const MOTOR_STATES_LOW_RATE_PERIOD: Duration = Duration::from_millis(50);
+const BATTERY_PERIOD: Duration = Duration::from_secs(1);
 
 /// Handle to the telemetry receive thread. The thread owns the telemetry socket and the
-/// publishers; dropping the handle stops the thread and joins it, which also closes the socket.
+/// publishers, and ticks the commander; dropping the handle stops the thread and joins it,
+/// which also closes the socket.
 pub struct TelemetryWorker {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -39,6 +50,7 @@ impl TelemetryWorker {
         session: UdpSession,
         publishers: Publishers,
         health: Arc<SensorHealth>,
+        command: Arc<CommandLink>,
         clock: Clock,
         logger: Logger,
     ) -> io::Result<Self> {
@@ -47,12 +59,16 @@ impl TelemetryWorker {
         let running = Arc::new(AtomicBool::new(true));
         let handle = thread::Builder::new().name("telemetry".into()).spawn({
             let running = Arc::clone(&running);
-            let telemetry = TelemetryLoop {
+            let mut telemetry = TelemetryLoop {
                 publishers,
                 health,
+                command,
                 clock,
                 logger,
+                status: Status::default(),
+                status_at: None,
                 low_rate_due: Cell::new(None),
+                battery_due: Cell::new(None),
             };
             move || telemetry.run(&session.socket, &running)
         })?;
@@ -76,22 +92,49 @@ impl Drop for TelemetryWorker {
 struct TelemetryLoop {
     publishers: Publishers,
     health: Arc<SensorHealth>,
+    command: Arc<CommandLink>,
     clock: Clock,
     logger: Logger,
+    /// The controller's status, put together from the status datagrams heard so far
+    status: Status,
+    /// When the last status datagram arrived; None when the status is not trusted
+    status_at: Option<Instant>,
     // When the next motor_states_low_rate message is due (None: send the next one). A Cell
-    // because the loop runs on &self; only the telemetry thread ever touches it.
+    // because the publishing runs on &self; only the telemetry thread ever touches it.
     low_rate_due: Cell<Option<Instant>>,
+    battery_due: Cell<Option<Instant>>,
+}
+
+/// The status to act on at `now`: `status` while its last datagram is younger than
+/// [`STATUS_TIMEOUT`], otherwise forgotten (`heard_at` is cleared with it).
+fn fresh(status: &mut Status, heard_at: &mut Option<Instant>, now: Instant) -> bool {
+    let fresh = heard_at.is_some_and(|at| now.duration_since(at) < STATUS_TIMEOUT);
+    if !fresh && heard_at.take().is_some() {
+        *status = Status::default();
+        return false;
+    }
+    true
 }
 
 impl TelemetryLoop {
-    fn run(&self, socket: &UdpSocket, running: &AtomicBool) {
+    fn run(&mut self, socket: &UdpSocket, running: &AtomicBool) {
         // A UDP datagram is at most 65507 bytes
         let mut buf = vec![0u8; 65_507];
 
         while running.load(Ordering::Relaxed) {
+            if !fresh(&mut self.status, &mut self.status_at, Instant::now()) {
+                log_warn!(
+                    &self.logger,
+                    "[Telemetry] No status from the controller for {:.1} s: mode reports motion \
+                     8 and motion keys are not sent until it answers again",
+                    STATUS_TIMEOUT.as_secs_f32()
+                );
+            }
+            self.command.tick(self.status.state());
+
             let (n, from) = match socket.recv_from(&mut buf) {
                 Ok(r) => r,
-                // Timed out: go back and check `running`
+                // Timed out: go back to tick the commander and check `running`
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -107,77 +150,75 @@ impl TelemetryLoop {
                         self.logger.throttle(LOG_THROTTLE),
                         "[Telemetry] recv failed: {e}"
                     );
+                    // A connected UDP socket reports "connection refused" at once while
+                    // nothing listens on the controller's port: do not spin on it
+                    thread::sleep(RECV_TIMEOUT);
                     continue;
                 }
             };
 
             // Counted whether or not any section parses: an arriving datagram is the proof that
             // the UDP link is alive, and the monitor's table shows it (with its source address)
-            // in place of the per-second "Received N bytes" line this used to log
+            // in place of the per-second "Received N bytes" line this used to log. A datagram
+            // this node cannot read at all shows there as a parse warning.
             let line = String::from_utf8_lossy(&buf[..n]);
-            let (telemetry, warnings) = protocol::parse_telemetry(&line);
-            self.health.record_telemetry(from, !warnings.is_empty());
-            for warning in &warnings {
-                log_warn!(
-                    self.logger.throttle(LOG_THROTTLE),
-                    "[Telemetry] Skipping {warning}"
-                );
-            }
+            let telemetry = protocol::parse_telemetry(&line);
+            let unreadable = telemetry == Telemetry::Other && !line.starts_with("kind=");
+            self.health.record_telemetry(from, unreadable);
 
             match telemetry {
-                Some(Telemetry::Battery(battery)) => self.publish_battery(&battery),
-                Some(Telemetry::Sections(sections)) => self.publish_sections(&sections),
-                None => {}
+                Telemetry::Status(newer) => {
+                    self.status.merge(newer);
+                    self.status_at = Some(Instant::now());
+                }
+                Telemetry::Sections(sections) => self.publish_sections(&sections),
+                Telemetry::Refused(reasons) => self.command.refused(reasons),
+                Telemetry::Other => {}
             }
         }
     }
 
+    /// A value the BMS did not report is NaN (BatteryState's convention for "unmeasured").
     fn publish_battery(&self, battery: &Battery) {
         let msg = BatteryState {
             header: Header {
                 stamp: self.stamp(),
                 ..Default::default()
             },
-            voltage: battery.voltage,
-            current: battery.current,
+            voltage: battery.voltage.unwrap_or(f32::NAN),
+            current: battery.current.unwrap_or(f32::NAN),
             // The BMS reports 0-100; BatteryState.percentage is defined on 0-1
-            percentage: battery.soc / 100.0,
-            temperature: battery.temperature,
+            percentage: battery.soc.unwrap_or(f32::NAN) / 100.0,
+            temperature: battery.temperature.unwrap_or(f32::NAN),
             charge: f32::NAN,
             capacity: f32::NAN,
             design_capacity: f32::NAN,
             power_supply_status: match battery.charge_state {
-                ChargeState::Charging => BatteryState::POWER_SUPPLY_STATUS_CHARGING,
-                ChargeState::Discharging => BatteryState::POWER_SUPPLY_STATUS_DISCHARGING,
-                ChargeState::Idle => BatteryState::POWER_SUPPLY_STATUS_NOT_CHARGING,
+                Some(ChargeState::Charging) => BatteryState::POWER_SUPPLY_STATUS_CHARGING,
+                Some(ChargeState::Discharging) => BatteryState::POWER_SUPPLY_STATUS_DISCHARGING,
+                Some(ChargeState::Idle) => BatteryState::POWER_SUPPLY_STATUS_NOT_CHARGING,
+                None => BatteryState::POWER_SUPPLY_STATUS_UNKNOWN,
             },
             power_supply_health: BatteryState::POWER_SUPPLY_HEALTH_UNKNOWN,
             power_supply_technology: BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN,
             present: true,
-            cell_voltage: battery.cells.map(Vec::from).unwrap_or_default(),
+            // The controller reports only the lowest cell voltage, so there is no per-cell list
             ..Default::default()
         };
         self.publish(&self.publishers.battery_state, msg, "battery_state");
-
-        log_debug!(
-            &self.logger,
-            "[Telemetry] BMS soc={:.1}% V={:.2} I={:.2} T={:.1}",
-            battery.soc,
-            battery.voltage,
-            battery.current,
-            battery.temperature,
-        );
     }
 
     fn publish_sections(&self, s: &Sections) {
         // TODO: monitor JOINT_TEMP for overheat and trigger a safety shutdown (thresholds in
         //       SafetyLock::trigger).
+        let now = Instant::now();
 
-        if s.has_imu() {
+        // Only while the controller says its IMU is usable: the old controller left the IMU
+        // section out when its IMU was not healthy, so `imu` was not published then either
+        if self.status.imu_ok == Some(true) && s.has_imu() {
             let msg = IMUState {
                 timestamp: self.timestamp_ns(),
-                // Telemetry carries no quaternion, so derive it from RPY; identity when there
-                // is no IMU_RPY section
+                // Telemetry carries no quaternion, so derive it from RPY (has_imu: it is there)
                 quaternion: s
                     .rpy
                     .map_or([1.0, 0.0, 0.0, 0.0], protocol::quaternion_from_rpy),
@@ -216,7 +257,7 @@ impl TelemetryLoop {
                 timestamp: self.timestamp_ns(),
                 states,
             };
-            if self.low_rate_is_due() {
+            if Self::is_due(&self.low_rate_due, MOTOR_STATES_LOW_RATE_PERIOD, now) {
                 self.publish(
                     &self.publishers.motor_states_low_rate,
                     msg.clone(),
@@ -226,31 +267,37 @@ impl TelemetryLoop {
             self.publish(&self.publishers.motor_states, msg, "motor_states");
         }
 
-        if let Some(mode) = s.mode_state {
-            let msg = Int32MultiArray {
-                data: mode.to_vec(),
-                ..Default::default()
-            };
-            self.publish(&self.publishers.mode, msg, "mode");
+        // The controller has no MODE_STATE: [policy state, motion state] is put together from
+        // the last policy this node was told and the controller's status
+        let msg = Int32MultiArray {
+            data: vec![
+                i32::from(self.command.policy()),
+                protocol::motion_state(self.status.state().as_ref()),
+            ],
+            ..Default::default()
+        };
+        self.publish(&self.publishers.mode, msg, "mode");
+
+        // Only what the controller has actually read from the BMS, as the old one did
+        if self.status.bms_ok == Some(true) && Self::is_due(&self.battery_due, BATTERY_PERIOD, now)
+        {
+            self.publish_battery(&s.battery);
         }
     }
 
-    /// Whether this joint section goes out on motor_states_low_rate too. The deadline steps by
-    /// whole periods, not from the moment of sending, so jitter in the ~5 ms telemetry spacing
-    /// does not stretch every period to the sample after it (below 20 Hz); after a gap longer
-    /// than a period (no telemetry) it restarts from now rather than bursting to catch up.
-    fn low_rate_is_due(&self) -> bool {
-        let now = Instant::now();
-        match self.low_rate_due.get() {
-            Some(due) if now < due => false,
-            Some(due) if now - due < MOTOR_STATES_LOW_RATE_PERIOD => {
-                self.low_rate_due
-                    .set(Some(due + MOTOR_STATES_LOW_RATE_PERIOD));
+    /// Whether something sent every `period` is due at `now`. The deadline steps by whole
+    /// periods, not from the moment of sending, so jitter in the telemetry spacing does not
+    /// stretch every period to the sample after it (below 20 Hz); after a gap longer than a
+    /// period (no telemetry) it restarts from now rather than bursting to catch up.
+    fn is_due(due: &Cell<Option<Instant>>, period: Duration, now: Instant) -> bool {
+        match due.get() {
+            Some(at) if now < at => false,
+            Some(at) if now - at < period => {
+                due.set(Some(at + period));
                 true
             }
             _ => {
-                self.low_rate_due
-                    .set(Some(now + MOTOR_STATES_LOW_RATE_PERIOD));
+                due.set(Some(now + period));
                 true
             }
         }
@@ -282,5 +329,53 @@ impl TelemetryLoop {
             sec: i32::try_from(nsec.div_euclid(1_000_000_000)).unwrap_or(i32::MAX),
             nanosec: nsec.rem_euclid(1_000_000_000) as u32,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn low_rate_steps_by_whole_periods_and_restarts_after_a_gap() {
+        let t0 = Instant::now();
+        let period = ms(50);
+        let due = Cell::new(None);
+        assert!(TelemetryLoop::is_due(&due, period, t0));
+        assert!(!TelemetryLoop::is_due(&due, period, t0 + ms(49)));
+        // 5 ms late: sent, and the next one is still due on the grid
+        assert!(TelemetryLoop::is_due(&due, period, t0 + ms(55)));
+        assert!(TelemetryLoop::is_due(&due, period, t0 + ms(100)));
+        // A gap longer than a period: one message, then a fresh grid from there
+        assert!(TelemetryLoop::is_due(&due, period, t0 + ms(400)));
+        assert!(!TelemetryLoop::is_due(&due, period, t0 + ms(449)));
+        assert!(TelemetryLoop::is_due(&due, period, t0 + ms(450)));
+    }
+
+    #[test]
+    fn a_status_is_forgotten_once_and_only_after_the_controller_goes_quiet() {
+        let t0 = Instant::now();
+        let heard = Status {
+            behavior: Some("rl_fcn".into()),
+            ..Default::default()
+        };
+        let (mut status, mut at) = (heard.clone(), Some(t0));
+        assert!(fresh(&mut status, &mut at, t0 + ms(2499)));
+        assert_eq!(status, heard);
+        assert!(
+            !fresh(&mut status, &mut at, t0 + STATUS_TIMEOUT),
+            "reported once"
+        );
+        assert_eq!((status.clone(), at), (Status::default(), None));
+        assert!(
+            fresh(&mut status, &mut at, t0 + ms(9000)),
+            "not reported again"
+        );
+        // Never heard: nothing to forget and nothing to report
+        assert!(fresh(&mut Status::default(), &mut None, t0));
     }
 }

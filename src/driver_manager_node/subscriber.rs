@@ -2,7 +2,7 @@ use rclrs::*;
 use ros_env::geometry_msgs::msg::Twist;
 use std::sync::Arc;
 
-use super::command::{CommandLink, SafetyLock};
+use super::command::{CommandLink, Intent, SafetyLock};
 use super::parameters::VelocityScale;
 use super::protocol;
 
@@ -25,9 +25,8 @@ impl Subscribers {
         let worker = node.create_worker(context);
 
         Ok(Self {
-            // No watchdog: when upstream stops publishing cmd_vel this simply stops sending AXES
-            // and never sends a stop command. Whether the robot halts is up to the controller's
-            // own timeout.
+            // When upstream stops publishing cmd_vel the commander sends one zero velocity after
+            // 300 ms (the old controller's own timeout); the new controller's is 500 ms.
             _cmd_vel: worker.create_subscription(
                 "cmd_vel".keep_last(10),
                 |ctx: &mut CmdVelContext, msg: Twist| {
@@ -41,7 +40,7 @@ impl Subscribers {
                         [msg.linear.x, msg.linear.y, msg.angular.z],
                         &ctx.velocity_scale.gains(),
                     );
-                    ctx.command.send(&protocol::axes_command(vx, vy, wz));
+                    ctx.command.intend(Intent::Velocity([vx, vy, wz]));
                 },
             )?,
             _worker: worker,

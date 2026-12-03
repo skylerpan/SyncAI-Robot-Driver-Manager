@@ -3,29 +3,39 @@
 //! Pure functions only: no sockets, no Node and no ROS message types, so everything here can
 //! be tested with `cargo test` without a ROS environment or the real robot.
 //!
-//! The gait controller speaks ASCII in both directions:
+//! The motor controller speaks ASCII in both directions:
 //!
-//! * Commands (out): `AXES <vx> <vy> <wz>\n`, `MODE <char>\n`, `MODE <uint>\n`, `ESTOP\n`,
-//!   `RESET_SAFETY\n`
-//! * Telemetry (in): one line per datagram, made of whitespace-separated sections. Each section
-//!   is a keyword followed by its values, up to the next keyword; a datagram may carry any
-//!   subset of sections:
+//! * Commands (out), one line per datagram: `vel <vx> <vy> <wz>`, a behavior name (`stand`,
+//!   `rest`, `rl_fcn`, `rl_him`), `estop`, `resume`, `reset`. Each datagram is a new input to
+//!   the controller: a behavior name, `resume` or `reset` is a one-shot request that belongs to
+//!   its datagram, while the velocity and the estop level stay until changed. An empty line is
+//!   not an input; it only makes the controller send its replies to this node.
+//! * Telemetry (in): one `key=value` line per datagram, sent to whoever last sent the
+//!   controller a datagram. This node reads three kinds:
 //!
 //!   ```text
-//!   IMU_RPY r p y  ACC ax ay az  OMEGA wx wy wz  JOINT_POS q0 ... q11  MODE_STATE pol mot
+//!   kind=status   what the controller runs, why it stopped, each device's health; sent at
+//!                 once when it changes, otherwise once a second
+//!   kind=state    the latest values (attitude, joints, battery), 20 times a second
+//!   kind=request  the last behavior request; only a refusal's reason is kept, for the log
 //!   ```
 //!
-//!   `BMS_V2` is the exception: it always starts the line and is alone in its datagram.
+//!   A field with nothing to say is `-`, an unknown list element is `?`, and a line too long
+//!   for one datagram is cut between fields into several. So every datagram is parsed on its
+//!   own and a status may arrive in parts: [`Status::merge`] puts them together.
+//!
+//! Glossary: the navigation side says *motion key* ("0".."5") and *policy* (a number); the
+//! controller says *behavior* (a name). `mode` reports the old controller's *motion state*
+//! numbers, which this file derives from the controller's status.
 
-use std::fmt;
-
-/// Number of values in each JOINT_* section (quadruped: 4 legs x 3 DOF)
+/// Number of joints this node reports (quadruped: 4 legs x 3 DOF)
 pub const NUM_DOF: usize = 12;
 
-/// Value order within each JOINT_* section, using the G23 URDF's actuated joint names (the
-/// Ankle joints are fixed and not reported).
-// TODO: confirm this matches the controller's joint order; motor_states names are assigned
-//       positionally.
+/// Joint order of `motor_states`, using the G23 URDF's actuated joint names (the Ankle joints
+/// are fixed and not reported). The controller's order is LF, RF, LR, RR x abad, hip, knee:
+/// the same positions, so names are assigned positionally.
+// TODO: confirm on hardware that joint signs and zero positions match what the old controller
+//       reported.
 pub const JOINT_NAMES: [&str; NUM_DOF] = [
     "FL_HipX_joint",
     "FL_HipY_joint",
@@ -41,64 +51,31 @@ pub const JOINT_NAMES: [&str; NUM_DOF] = [
     "HR_Knee_joint",
 ];
 
-/// All section keywords; used to find where a section's values end
-const KEYWORDS: [&str; 10] = [
-    "BMS_V2",
-    "IMU_RPY",
-    "ACC",
-    "OMEGA",
-    "JOINT_POS",
-    "JOINT_VEL",
-    "JOINT_TAU",
-    "JOINT_TEMP",
-    "JOINT_ERR",
-    "MODE_STATE",
-];
-
-/// BMS_V2 value layout, as sent by the controller's bms.rs (1-based, token 0 is the keyword):
-///
-/// ```text
-/// 1 voltage[V]  2 current[A]  3 soc[%]  4 soh  5 mode  6 event1
-/// 7 thm0[C]  8 thm1[C]  9 thm2[C]  10 internal[C]  11..18 cell[0..7][V]
-/// ```
-///
-/// Everything up to thm1 is needed for the fields this node fills; the cells are optional so a
-/// shorter packet still yields a battery reading.
-const BMS_FULL_VALUES: usize = 18;
-const BMS_MIN_VALUES: usize = 8;
-const BMS_CELL_FIRST: usize = 11;
-const BMS_NUM_CELLS: usize = 8;
-
-/// Below this current magnitude [A] the pack is neither charging nor discharging; the same
-/// deadband bms.rs uses for its own mode code
+/// Below this current magnitude [A] the pack is neither charging nor discharging
 const BMS_IDLE_CURRENT: f32 = 0.1;
 
-/// Lies the robot down; sent when the safety lock is triggered
-pub const LIE_DOWN_COMMAND: &str = "MODE X\n";
+pub const ESTOP_LINE: &str = "estop\n";
+pub const RESUME_LINE: &str = "resume\n";
+pub const RESET_LINE: &str = "reset\n";
+/// Not an input: it only makes the controller answer this node.
+pub const LISTEN_LINE: &str = "\n";
 
-/// Clears the **controller's** own safety lock (sent by `set_safety_lock` with `false`).
-///
-/// The controller engages that lock on ESTOP, on `MODE R` (damping, motion key 3), when it judges
-/// it has lost control, and when a StandUp output is rejected; while it holds, every cycle is
-/// forced to JointDamping, and in ROS UDP mode nothing but this command releases it. It is a
-/// different lock from this node's `SafetyLock`, which only gates what this node
-/// sends. After the reset the controller waits for a stand command (motion key 0): it does not
-/// stand up by itself.
-pub const RESET_SAFETY_COMMAND: &str = "RESET_SAFETY\n";
-
-/// The emergency-stop motion key. It is not a MODE character, and it is the only key let
-/// through while the safety lock is engaged.
+/// The emergency-stop motion key: the only key let through while the safety lock is engaged.
 pub const ESTOP_KEY: &str = "4";
+
+/// Lateral speed limit [m/s]. The old controller clamped the lateral command to this at its
+/// protocol layer; the new one would allow 0.6, so the clamp moved here.
+pub const MAX_LATERAL: f64 = 0.4;
 
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
-pub fn axes_command(vx: f64, vy: f64, wz: f64) -> String {
-    format!("AXES {vx:.6} {vy:.6} {wz:.6}\n")
+pub fn vel_line([vx, vy, wz]: [f64; 3]) -> String {
+    format!("vel {vx:.6} {vy:.6} {wz:.6}\n")
 }
 
-/// Per-direction cmd_vel -> AXES correction gains, a plain snapshot of the `VelocityScale`
+/// Per-direction cmd_vel correction gains, a plain snapshot of the `VelocityScale`
 /// parameters
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VelocityGains {
@@ -111,7 +88,8 @@ pub struct VelocityGains {
 }
 
 /// Scales a planar command `[vx, vy, wz]` by the gain for each component's direction, picked by
-/// sign (zero counts as positive). Returns `(vx, vy, wz)` ready for `axes_command`.
+/// sign (zero counts as positive), then limits the lateral speed to [`MAX_LATERAL`]. Returns
+/// `(vx, vy, wz)`.
 // The reference implementation's comment says the controller's turn sign is opposite to
 // REP 103 and must be negated, but its code does not negate.
 // This follows the code (no negation); trust neither until verified on hardware.
@@ -119,53 +97,40 @@ pub fn scale_velocity([vx, vy, wz]: [f64; 3], gains: &VelocityGains) -> (f64, f6
     let pick = |v: f64, pos: f64, neg: f64| if v >= 0.0 { v * pos } else { v * neg };
     (
         pick(vx, gains.forward, gains.backward),
-        pick(vy, gains.left, gains.right),
+        pick(vy, gains.left, gains.right).clamp(-MAX_LATERAL, MAX_LATERAL),
         pick(wz, gains.angular_left, gains.angular_right),
     )
 }
 
-/// `set_policy_mode`: MODE followed by a **number** (the RL policy index)
-pub fn policy_mode_command(mode: u8) -> String {
-    format!("MODE {mode}\n")
+/// The locomotion behavior for a `set_policy_mode` number: 1 is HIMLoco, and everything else
+/// is PPO, the same fallback the old controller applied to numbers it did not know.
+pub fn locomotion_for(policy: u8) -> &'static str {
+    if policy == 1 { "rl_him" } else { "rl_fcn" }
 }
 
-/// `set_motion_key`: the service contract is a numeric string "0"-"5"; MODE is followed by a
-/// **character**.
-/// This and `policy_mode_command` are two commands on the same keyword; the controller tells
-/// them apart by the argument.
-pub fn motion_key_command(key: &str) -> Option<&'static str> {
-    match key {
-        "0" => Some("MODE Z\n"), // Stand
-        "1" => Some("MODE C\n"), // Locomotion (RL)
-        "2" => Some("MODE X\n"), // Lie down
-        "3" => Some("MODE R\n"), // Damping
-        ESTOP_KEY => Some("ESTOP\n"),
-        "5" => Some("MODE M\n"), // MPC
-        _ => None,
-    }
+/// Whether `behavior` is one of the controller's learned locomotion behaviors.
+pub fn is_locomotion(behavior: &str) -> bool {
+    behavior.starts_with("rl_")
 }
 
 // ---------------------------------------------------------------------------
 // Telemetry
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The battery fields of a `kind=state` datagram; a value the BMS did not report is None
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Battery {
-    pub voltage: f32,
-    pub current: f32,
+    pub voltage: Option<f32>,
+    pub current: Option<f32>,
     /// State of charge as reported by the BMS, 0-100 (not 0-1)
-    pub soc: f32,
-    /// Mean of the thermistors that reported a value; NaN if none did
-    pub temperature: f32,
-    pub charge_state: ChargeState,
-    /// Per-cell voltages, only when the packet carries all of them; a cell bms.rs has not read
-    /// yet is NaN
-    pub cells: Option<[f32; BMS_NUM_CELLS]>,
+    pub soc: Option<f32>,
+    pub temperature: Option<f32>,
+    pub charge_state: Option<ChargeState>,
 }
 
-/// Derived from the current sign (BatteryState: negative while discharging) rather than
-/// bms.rs's mode field, which checks the CHG FET bit first. That bit is also set during normal
-/// discharge, so the mode field can read "charging" while the robot is walking.
+/// Derived from the current sign (BatteryState: negative while discharging) rather than the
+/// BMS's own mode: its CHG FET bit is also set during normal discharge, so the mode can read
+/// "charging" while the robot is walking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChargeState {
     Charging,
@@ -185,7 +150,8 @@ impl ChargeState {
     }
 }
 
-/// A non-BMS datagram; sections that are absent or fail to parse are None
+/// A `kind=state` datagram. A list is None unless it holds exactly the expected number of
+/// items; an item the controller does not know (`?`) reads 0.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sections {
     pub rpy: Option<[f32; 3]>,
@@ -195,27 +161,25 @@ pub struct Sections {
     pub joint_vel: Option<[f32; NUM_DOF]>,
     pub joint_tau: Option<[f32; NUM_DOF]>,
     pub joint_temp: Option<[f32; NUM_DOF]>,
+    /// Fault cause code per joint: 0 none, 1 over temperature, 2 over current, 3 over voltage,
+    /// 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other
     pub joint_err: Option<[i32; NUM_DOF]>,
-    /// [policy state, motion state]
-    pub mode_state: Option<[i32; 2]>,
+    pub battery: Battery,
 }
 
 impl Sections {
-    /// Publish IMUState if any IMU section is present; missing fields are zeroed
-    // TODO: confirm the firmware always packs IMU_RPY / ACC / OMEGA into one datagram;
-    //       if it splits them, this publishes IMUState with zeroed fields instead of
-    //       dropping it.
+    /// Publish IMUState only when the attitude is present; other missing fields are zeroed.
+    // Unlike the old controller's sections, a long line is cut between fields into several
+    // datagrams that each say `kind=state`: a part without `rpy` must not become a message
+    // with a made-up attitude.
     pub fn has_imu(&self) -> bool {
-        self.rpy.is_some() || self.acc.is_some() || self.omega.is_some()
+        self.rpy.is_some()
     }
 
-    /// Publish MotorStates if any JOINT_* section is present; missing fields are zeroed
+    /// Publish MotorStates only when the positions are present, for the same reason; other
+    /// missing fields are zeroed.
     pub fn has_joints(&self) -> bool {
         self.joint_pos.is_some()
-            || self.joint_vel.is_some()
-            || self.joint_tau.is_some()
-            || self.joint_temp.is_some()
-            || self.joint_err.is_some()
     }
 }
 
@@ -224,79 +188,32 @@ impl Sections {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub enum Telemetry {
-    Battery(Battery),
+    Status(Status),
     Sections(Sections),
+    /// The controller refused a behavior request, and why.
+    Refused(String),
+    /// Anything this node has no use for, or not a reply at all.
+    Other,
 }
 
-/// Why a section was skipped; other sections in the same datagram are unaffected
-#[derive(Debug, PartialEq)]
-pub enum ParseWarning {
-    TooFewValues {
-        section: &'static str,
-        expected: usize,
-        got: usize,
-    },
-    /// BMS_V2 has optional trailing values, so its message states both the full layout and the
-    /// minimum
-    BmsTooShort { got: usize },
-    InvalidToken {
-        section: &'static str,
-        token: String,
-    },
-}
-
-impl fmt::Display for ParseWarning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooFewValues {
-                section,
-                expected,
-                got,
-            } => write!(f, "{section}: expected {expected} values, got {got}"),
-            Self::BmsTooShort { got } => write!(
-                f,
-                "BMS_V2: expected {BMS_FULL_VALUES} values (minimum {BMS_MIN_VALUES}), got {got}"
-            ),
-            Self::InvalidToken { section, token } => {
-                write!(f, "{section}: invalid token '{token}'")
-            }
-        }
+/// Parses one telemetry datagram. Only its first line counts: the controller sends one line
+/// each.
+///
+/// Parsing is defensive and total: any text gives a [`Telemetry`], never a panic, and a list
+/// of the wrong length is skipped instead of producing garbage; other fields in the same
+/// datagram are unaffected.
+pub fn parse_telemetry(line: &str) -> Telemetry {
+    let line = line.lines().next().unwrap_or_default();
+    let mut fields = line.split(' ').filter_map(|token| token.split_once('='));
+    match fields.next() {
+        Some(("kind", "status")) => Telemetry::Status(status(fields)),
+        Some(("kind", "state")) => Telemetry::Sections(sections(fields)),
+        Some(("kind", "request")) => refusal(fields),
+        _ => Telemetry::Other,
     }
 }
 
-/// Parses one telemetry datagram.
-///
-/// Parsing is defensive: a section with too few values, or a token that is not a finite number,
-/// is skipped and reported in the warnings instead of producing garbage; other sections in the
-/// same datagram are unaffected.
-/// An empty datagram returns `(None, [])`.
-pub fn parse_telemetry(line: &str) -> (Option<Telemetry>, Vec<ParseWarning>) {
-    let mut parser = SectionParser {
-        tokens: line.split_whitespace().collect(),
-        warnings: Vec::new(),
-    };
-
-    let telemetry = match parser.tokens.first() {
-        None => None,
-        Some(&"BMS_V2") => parser.battery().map(Telemetry::Battery),
-        Some(_) => Some(Telemetry::Sections(Sections {
-            rpy: parser.values("IMU_RPY", parse_f32),
-            acc: parser.values("ACC", parse_f32),
-            omega: parser.values("OMEGA", parse_f32),
-            joint_pos: parser.values("JOINT_POS", parse_f32),
-            joint_vel: parser.values("JOINT_VEL", parse_f32),
-            joint_tau: parser.values("JOINT_TAU", parse_f32),
-            joint_temp: parser.values("JOINT_TEMP", parse_f32),
-            joint_err: parser.values("JOINT_ERR", parse_i32),
-            mode_state: parser.values("MODE_STATE", parse_i32),
-        })),
-    };
-
-    (telemetry, parser.warnings)
-}
-
-/// Derives a quaternion from RPY (ZYX, radians assumed), ordered **[w, x, y, z]**.
-// TODO: confirm IMU_RPY is in radians, not degrees; if degrees, orientation is nonsense.
+/// Derives a quaternion from RPY (ZYX, radians), ordered **[w, x, y, z]**.
 pub fn quaternion_from_rpy([roll, pitch, yaw]: [f32; 3]) -> [f32; 4] {
     let (sr, cr) = (roll * 0.5).sin_cos();
     let (sp, cp) = (pitch * 0.5).sin_cos();
@@ -309,307 +226,440 @@ pub fn quaternion_from_rpy([roll, pitch, yaw]: [f32; 3]) -> [f32; 4] {
     ]
 }
 
-fn parse_f32(token: &str) -> Option<f32> {
-    token.parse::<f32>().ok().filter(|v| v.is_finite())
-}
-
-fn parse_i32(token: &str) -> Option<i32> {
-    // Same as the reference implementation (strtol, then cast to int): only out of i64 range is
-    // an error; out of i32 range is truncated
-    token.parse::<i64>().ok().map(|v| v as i32)
-}
-
-struct SectionParser<'a> {
-    tokens: Vec<&'a str>,
-    warnings: Vec<ParseWarning>,
-}
-
-impl SectionParser<'_> {
-    /// Finds the (first) `section` keyword and takes N values from what follows it, up to the
-    /// next keyword.
-    /// More than N values is fine; fewer than N, or any value failing to parse, skips the whole
-    /// section.
-    fn values<T: Copy + Default, const N: usize>(
-        &mut self,
-        section: &'static str,
-        parse: fn(&str) -> Option<T>,
-    ) -> Option<[T; N]> {
-        let start = self.tokens.iter().position(|&t| t == section)? + 1;
-        let raw: Vec<&str> = self.tokens[start..]
-            .iter()
-            .copied()
-            .take_while(|t| !KEYWORDS.contains(t))
-            .collect();
-
-        if raw.len() < N {
-            self.warnings.push(ParseWarning::TooFewValues {
-                section,
-                expected: N,
-                got: raw.len(),
-            });
-            return None;
+fn status<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Status {
+    let mut status = Status::default();
+    for (key, text) in fields {
+        match key {
+            "behavior" => status.behavior = Some(text.into()),
+            "moving_to" => status.moving_to = Some((text != "-").then(|| text.into())),
+            "stop" => status.stop = Some(text.into()),
+            "imu_health" => status.imu_ok = Some(text == "ok"),
+            "bms_health" => status.bms_ok = Some(text == "ok"),
+            _ => {}
         }
+    }
+    status
+}
 
-        let mut out = [T::default(); N];
-        for (slot, token) in out.iter_mut().zip(raw) {
-            let Some(value) = parse(token) else {
-                self.warnings.push(ParseWarning::InvalidToken {
-                    section,
-                    token: token.to_owned(),
-                });
-                return None;
-            };
-            *slot = value;
+fn sections<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Sections {
+    let mut s = Sections::default();
+    for (key, text) in fields {
+        match key {
+            "rpy" => s.rpy = list(text),
+            "omega" => s.omega = list(text),
+            "acc" => s.acc = list(text),
+            "q" => s.joint_pos = list(text),
+            "dq" => s.joint_vel = list(text),
+            "tau" => s.joint_tau = list(text),
+            "motor_c" => s.joint_temp = list(text),
+            // f32 -> i32 `as` truncates toward zero and saturates
+            "fault" => s.joint_err = list(text).map(|v: [f32; NUM_DOF]| v.map(|code| code as i32)),
+            "soc" => s.battery.soc = text.parse().ok(),
+            "batt_v" => s.battery.voltage = text.parse().ok(),
+            "batt_a" => {
+                s.battery.current = text.parse().ok();
+                s.battery.charge_state = s.battery.current.map(ChargeState::from_current);
+            }
+            "batt_c" => s.battery.temperature = text.parse().ok(),
+            _ => {}
         }
-        Some(out)
+    }
+    s
+}
+
+fn refusal<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Telemetry {
+    let (mut refused, mut reasons) = (false, "");
+    for (key, text) in fields {
+        match key {
+            "state" => refused = text == "rejected",
+            "reasons" => reasons = text,
+            _ => {}
+        }
+    }
+    if refused {
+        Telemetry::Refused(reasons.into())
+    } else {
+        Telemetry::Other
+    }
+}
+
+/// Exactly `N` comma-separated numbers; a non-finite or unreadable item is 0.
+fn list<const N: usize>(text: &str) -> Option<[f32; N]> {
+    let mut out = [0.0; N];
+    let mut items = text.split(',');
+    for slot in &mut out {
+        let value = items.next()?.parse::<f32>().unwrap_or(0.0);
+        *slot = if value.is_finite() { value } else { 0.0 };
+    }
+    items.next().is_none().then_some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Controller status
+// ---------------------------------------------------------------------------
+
+/// What is known of the controller's status. A field is `None` until a datagram carried it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Status {
+    pub behavior: Option<String>,
+    /// `Some(None)`: no handover in progress
+    pub moving_to: Option<Option<String>>,
+    /// The controller's stop reason, `-` while running
+    pub stop: Option<String>,
+    pub imu_ok: Option<bool>,
+    pub bms_ok: Option<bool>,
+}
+
+/// The part of a status the commander and `mode` need, once all of it is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub behavior: String,
+    pub moving_to: Option<String>,
+    pub stop: String,
+}
+
+impl Status {
+    /// Takes every field `newer` carries and keeps the rest.
+    pub fn merge(&mut self, newer: Status) {
+        self.behavior = newer.behavior.or(self.behavior.take());
+        self.moving_to = newer.moving_to.or(self.moving_to.take());
+        self.stop = newer.stop.or(self.stop.take());
+        self.imu_ok = newer.imu_ok.or(self.imu_ok);
+        self.bms_ok = newer.bms_ok.or(self.bms_ok);
     }
 
-    // TODO: trigger a safety shutdown when soc < 20%. The judgement has moved to
-    //       syncai_robot_state (RobotStatus::WARNING below 20%, cleared above 25%); what is
-    //       missing is the actuation: that node only reports, and this one exposes no service
-    //       for it to call, so nothing lies the robot down yet.
-    fn battery(&mut self) -> Option<Battery> {
-        let got = self.tokens.len() - 1;
-        if got < BMS_MIN_VALUES {
-            self.warnings.push(ParseWarning::BmsTooShort { got });
-            return None;
-        }
-
-        // As lenient as the reference implementation (strtod): an unparsable field becomes 0
-        // rather than dropping the whole packet
-        let value = |i: usize| self.tokens[i].parse::<f32>().unwrap_or(0.0);
-        // bms.rs sends 0.0 for a sensor it has not read yet, so 0.0 means "missing" here
-        let present = |v: f32| v.is_finite() && v != 0.0;
-
-        // A plain mean would be dragged toward zero by a missing thermistor
-        let temps: Vec<f32> = [value(7), value(8)]
-            .into_iter()
-            .filter(|&t| present(t))
-            .collect();
-        let temperature = if temps.is_empty() {
-            f32::NAN
-        } else {
-            temps.iter().sum::<f32>() / temps.len() as f32
-        };
-
-        let cells = (got >= BMS_FULL_VALUES).then(|| {
-            std::array::from_fn(|i| {
-                let v = value(BMS_CELL_FIRST + i);
-                if present(v) { v } else { f32::NAN }
-            })
-        });
-
-        let current = value(2);
-        Some(Battery {
-            voltage: value(1),
-            current,
-            soc: value(3),
-            temperature,
-            charge_state: ChargeState::from_current(current),
-            cells,
+    pub fn state(&self) -> Option<State> {
+        Some(State {
+            behavior: self.behavior.clone()?,
+            moving_to: self.moving_to.clone()?,
+            stop: self.stop.clone()?,
         })
     }
 }
 
+/// How a controller stop is cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clearing {
+    /// It is not stopped.
+    NotStopped,
+    /// `resume` clears it (operator stop, battery).
+    Resume,
+    /// `reset` clears it (hardware, unusable actions).
+    Reset,
+    /// Nothing clears it short of restarting the controller.
+    Impossible,
+    /// The reason is not known: `reset` once, then `resume` once.
+    Blind,
+}
+
+/// For the controller's stop reason; `None`: the controller's status is not known.
+pub fn clearing_for(stop: Option<&str>) -> Clearing {
+    match stop {
+        Some("-") => Clearing::NotStopped,
+        Some("operator" | "battery_low" | "battery_cell_low" | "battery_hot") => Clearing::Resume,
+        Some("hardware" | "invalid_actions" | "source_unhealthy") => Clearing::Reset,
+        Some("shutdown" | "decision_lost") => Clearing::Impossible,
+        _ => Clearing::Blind,
+    }
+}
+
+/// `mode`'s motion state when the controller's status is not known.
+pub const MOTION_UNKNOWN: i32 = 8;
+
+/// The old controller's motion state number for the new controller's status: 3 while stopped,
+/// 2 while handing over to `rest`, 0 while standing or standing up, 1 while walking, 5 in the
+/// MPC gait, and 8 lying idle or anything not recognised (including a status that is absent).
+pub fn motion_state(state: Option<&State>) -> i32 {
+    let Some(state) = state else {
+        return MOTION_UNKNOWN;
+    };
+    if state.stop != "-" {
+        return 3;
+    }
+    match (state.behavior.as_str(), state.moving_to.as_deref()) {
+        (_, Some("rest")) => 2,
+        ("rest", Some("stand")) | ("stand", _) => 0,
+        ("gait_mpc", _) => 5,
+        (behavior, _) if is_locomotion(behavior) => 1,
+        _ => MOTION_UNKNOWN,
+    }
+}
+
+#[cfg(test)]
+pub mod samples {
+    //! Replies captured from the real controller (MotorControl, sim backend, 2026-12-01) by
+    //! sending it an empty line. Kept byte for byte.
+
+    pub const STATUS_WALKING: &str = "kind=status behavior=rl_fcn moving_to=- failure=- stop=- stopped_while=- stop_fired=- stop_joints=- stop_rule=- stop_lost=- stop_battery=- stop_dropped_rule=- stop_source=- motors_health=ok motors_fault=- motors_limit=- motors_warn=- imu_health=ok imu_fault=- imu_limit=- imu_warn=- bms_health=absent bms_fault=- bms_limit=- bms_warn=- faulted_joints=- unseen_joints=- status_word_stale_joints=- feedback_late_joints=-";
+    pub const STATUS_STOPPED: &str = "kind=status behavior=rest moving_to=- failure=- stop=operator stopped_while=rl_fcn stop_fired=1 stop_joints=- stop_rule=- stop_lost=- stop_battery=- stop_dropped_rule=- stop_source=- motors_health=ok motors_fault=- motors_limit=- motors_warn=- imu_health=ok imu_fault=- imu_limit=- imu_warn=- bms_health=absent bms_fault=- bms_limit=- bms_warn=- faulted_joints=- unseen_joints=- status_word_stale_joints=- feedback_late_joints=-";
+    pub const REQUEST_DONE: &str = "kind=request seq=11606 state=ok target=rl_fcn reasons=-";
+    pub const REQUEST_REFUSED: &str = "kind=request seq=14145 state=rejected target=rl_fcn reasons=當前行為還沒跑完準備動作，目標需要從站定的姿勢進來，等它跑完再切";
+    pub const STATE: &str = "kind=state seq=4851969 age_ms=0 rpy=-0.0035,-0.0029,-0.0213 omega=-0.0000,0.0000,0.0000 acc=0.028,-0.034,9.810 q=-0.1101,-0.7099,1.3194,0.0812,-0.6451,1.3331,-0.1132,-0.7340,1.3196,0.1043,-0.6203,1.3203 dq=0.0000,-0.0000,0.0000,0.0000,-0.0000,0.0000,-0.0000,0.0000,-0.0000,-0.0000,0.0000,-0.0000 tau=3.63,0.07,-3.99,-4.79,-0.84,-5.90,4.73,0.45,-4.76,-3.36,-0.83,-4.18 motor_c=?,?,?,?,?,?,?,?,?,?,?,? driver_c=?,?,?,?,?,?,?,?,?,?,?,? fault=0,0,0,0,0,0,0,0,0,0,0,0 fault_detail=0,0,0,0,0,0,0,0,0,0,0,0 soc=- batt_v=- batt_a=- batt_c=- charge=- soh=- min_cell_v=- packs=- packs_v=- packs_c=- loop_hz=996.6 longest_tick_ms=4.14";
+}
+
 #[cfg(test)]
 mod tests {
+    use super::samples::*;
     use super::*;
 
-    fn sections(line: &str) -> (Sections, Vec<ParseWarning>) {
-        match parse_telemetry(line) {
-            (Some(Telemetry::Sections(s)), w) => (s, w),
-            other => panic!("expected sections, got {other:?}"),
-        }
-    }
-
-    fn joints(start: f32) -> String {
-        (0..NUM_DOF)
-            .map(|i| (start + i as f32).to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    #[test]
-    fn empty_datagram() {
-        assert_eq!(parse_telemetry(""), (None, vec![]));
-        assert_eq!(parse_telemetry(" \n\t "), (None, vec![]));
-    }
-
-    fn battery(line: &str) -> Battery {
-        match parse_telemetry(line) {
-            (Some(Telemetry::Battery(b)), w) if w.is_empty() => b,
-            other => panic!("expected battery, got {other:?}"),
+    fn state(behavior: &str, moving_to: Option<&str>, stop: &str) -> State {
+        State {
+            behavior: behavior.into(),
+            moving_to: moving_to.map(Into::into),
+            stop: stop.into(),
         }
     }
 
     #[test]
-    fn battery_minimum_packet() {
-        let b = battery("BMS_V2 48.5 -2.25 87 x x x 30 34 3.7 3.7\n");
+    fn command_lines() {
         assert_eq!(
-            b,
-            Battery {
-                voltage: 48.5,
-                current: -2.25,
-                soc: 87.0,
-                temperature: 32.0,
-                charge_state: ChargeState::Discharging,
-                cells: None,
+            vel_line([0.5, -0.25, 1.0]),
+            "vel 0.500000 -0.250000 1.000000\n"
+        );
+        assert_eq!(locomotion_for(0), "rl_fcn");
+        assert_eq!(locomotion_for(1), "rl_him");
+        assert_eq!(
+            locomotion_for(7),
+            "rl_fcn",
+            "an unknown policy falls back to PPO"
+        );
+        assert!(is_locomotion("rl_him") && !is_locomotion("stand"));
+    }
+
+    #[test]
+    fn velocity_is_scaled_by_direction_and_the_lateral_speed_is_limited() {
+        let gains = VelocityGains {
+            forward: 2.0,
+            backward: 3.0,
+            left: 1.0,
+            right: 0.5,
+            angular_left: 4.0,
+            angular_right: 5.0,
+        };
+        assert_eq!(scale_velocity([1.0, 0.2, 1.0], &gains), (2.0, 0.2, 4.0));
+        assert_eq!(
+            scale_velocity([-1.0, -0.2, -1.0], &gains),
+            (-3.0, -0.1, -5.0)
+        );
+        assert_eq!(
+            scale_velocity([0.0, 0.9, 0.0], &gains),
+            (0.0, MAX_LATERAL, 0.0)
+        );
+        assert_eq!(
+            scale_velocity([0.0, -2.0, 0.0], &gains),
+            (0.0, -MAX_LATERAL, 0.0)
+        );
+    }
+
+    #[test]
+    fn each_stop_reason_has_its_way_out() {
+        let cases = [
+            (Some("-"), Clearing::NotStopped),
+            (Some("operator"), Clearing::Resume),
+            (Some("battery_low"), Clearing::Resume),
+            (Some("battery_cell_low"), Clearing::Resume),
+            (Some("battery_hot"), Clearing::Resume),
+            (Some("hardware"), Clearing::Reset),
+            (Some("invalid_actions"), Clearing::Reset),
+            (Some("source_unhealthy"), Clearing::Reset),
+            (Some("shutdown"), Clearing::Impossible),
+            (Some("decision_lost"), Clearing::Impossible),
+            (Some("something_new"), Clearing::Blind),
+            (None, Clearing::Blind),
+        ];
+        for (stop, clearing) in cases {
+            assert_eq!(clearing_for(stop), clearing, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn motion_state_follows_the_old_controller_s_numbers() {
+        let cases = [
+            (state("rest", None, "-"), 8),
+            (state("rest", Some("stand"), "-"), 0),
+            (state("stand", None, "-"), 0),
+            (state("stand", Some("rl_fcn"), "-"), 0),
+            (state("rl_fcn", None, "-"), 1),
+            (state("rl_him", Some("stand"), "-"), 1),
+            (state("stand", Some("rest"), "-"), 2),
+            (state("gait_mpc", None, "-"), 5),
+            (state("something_new", None, "-"), 8),
+            (state("rest", None, "operator"), 3),
+            (state("rl_fcn", None, "hardware"), 3),
+            (state("rest", None, "something_new"), 3),
+        ];
+        for (state, motion) in cases {
+            assert_eq!(motion_state(Some(&state)), motion, "{state:?}");
+        }
+        assert_eq!(motion_state(None), MOTION_UNKNOWN);
+    }
+
+    #[test]
+    fn charge_state_comes_from_the_current_sign() {
+        assert_eq!(ChargeState::from_current(1.5), ChargeState::Charging);
+        assert_eq!(ChargeState::from_current(-1.5), ChargeState::Discharging);
+        assert_eq!(ChargeState::from_current(0.05), ChargeState::Idle);
+        assert_eq!(ChargeState::from_current(-0.1), ChargeState::Idle);
+    }
+
+    #[test]
+    fn quaternion_is_w_first() {
+        assert_eq!(quaternion_from_rpy([0.0; 3]), [1.0, 0.0, 0.0, 0.0]);
+        let [w, x, y, z] = quaternion_from_rpy([0.0, 0.0, std::f32::consts::FRAC_PI_2]);
+        assert!((w - z).abs() < 1e-6 && x.abs() < 1e-6 && y.abs() < 1e-6);
+        assert!((w * w + z * z - 1.0).abs() < 1e-6);
+    }
+
+    fn status_of(text: &str) -> Status {
+        match parse_telemetry(text) {
+            Telemetry::Status(status) => status,
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    fn sections_of(text: &str) -> Sections {
+        match parse_telemetry(text) {
+            Telemetry::Sections(sections) => sections,
+            other => panic!("expected a state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_real_status_line_while_walking() {
+        let status = status_of(STATUS_WALKING);
+        assert_eq!(
+            status,
+            Status {
+                behavior: Some("rl_fcn".into()),
+                moving_to: Some(None),
+                stop: Some("-".into()),
+                imu_ok: Some(true),
+                bms_ok: Some(false),
             }
         );
-    }
-
-    #[test]
-    fn battery_full_packet_from_bms_rs() {
-        // The exact format bms.rs emits; cell 6 has not been read yet
-        let b = battery(
-            "BMS_V2 30.12 3.45 85.8 1000 1 0 25.0 26.0 27.0 30.0 \
-             3.765 3.766 3.767 3.768 3.769 3.770 0.000 3.772\n",
-        );
-        assert_eq!(b.temperature, 25.5);
-        assert_eq!(b.charge_state, ChargeState::Charging);
-        let cells = b.cells.unwrap();
-        assert_eq!(cells[0], 3.765);
-        assert!(cells[6].is_nan());
-        assert_eq!(cells[7], 3.772);
-    }
-
-    #[test]
-    fn battery_missing_thermistors() {
-        // One missing: the other is used as-is, not halved
-        assert_eq!(battery("BMS_V2 30 0 50 0 0 0 0.0 26.0").temperature, 26.0);
-        // Both missing: NaN, BatteryState's "unmeasured"
-        assert!(battery("BMS_V2 30 0 50 0 0 0 0.0 0.0").temperature.is_nan());
-    }
-
-    #[test]
-    fn battery_charge_state_deadband() {
-        let state = |i: &str| battery(&format!("BMS_V2 30 {i} 50 0 0 0 25 25")).charge_state;
-        assert_eq!(state("0.05"), ChargeState::Idle);
-        assert_eq!(state("-0.1"), ChargeState::Idle);
-        assert_eq!(state("0.2"), ChargeState::Charging);
-        assert_eq!(state("-0.2"), ChargeState::Discharging);
-    }
-
-    #[test]
-    fn battery_too_short() {
-        let (t, w) = parse_telemetry("BMS_V2 48.5 1 87");
-        assert_eq!(t, None);
-        assert_eq!(w, vec![ParseWarning::BmsTooShort { got: 3 }]);
         assert_eq!(
-            w[0].to_string(),
-            "BMS_V2: expected 18 values (minimum 8), got 3"
+            status.state(),
+            Some(State {
+                behavior: "rl_fcn".into(),
+                moving_to: None,
+                stop: "-".into(),
+            })
         );
     }
 
     #[test]
-    fn full_datagram() {
-        let line = format!(
-            "IMU_RPY 0.1 0.2 0.3 ACC 0 0 9.8 OMEGA 1 2 3 JOINT_POS {} JOINT_ERR {} MODE_STATE 1 8",
-            joints(0.0),
-            joints(100.0),
-        );
-        let (s, w) = sections(&line);
-        assert!(w.is_empty(), "{w:?}");
-        assert_eq!(s.rpy, Some([0.1, 0.2, 0.3]));
-        assert_eq!(s.acc, Some([0.0, 0.0, 9.8]));
-        assert_eq!(s.omega, Some([1.0, 2.0, 3.0]));
-        assert_eq!(s.joint_pos.unwrap()[11], 11.0);
-        assert_eq!(s.joint_err.unwrap()[0], 100);
-        assert_eq!(s.joint_vel, None);
-        assert_eq!(s.mode_state, Some([1, 8]));
-        assert!(s.has_imu() && s.has_joints());
+    fn a_real_status_line_while_stopped() {
+        let state = status_of(STATUS_STOPPED).state().unwrap();
+        assert_eq!(state.behavior, "rest");
+        assert_eq!(state.stop, "operator");
     }
 
     #[test]
-    fn sections_in_any_order_and_subset() {
-        let (s, w) = sections("MODE_STATE 0 1 OMEGA 1 2 3");
-        assert!(w.is_empty());
-        assert_eq!(s.mode_state, Some([0, 1]));
-        assert_eq!(s.omega, Some([1.0, 2.0, 3.0]));
-        assert!(s.has_imu());
-        assert!(!s.has_joints());
-    }
-
-    #[test]
-    fn short_section_is_skipped_others_kept() {
-        let (s, w) = sections("IMU_RPY 0.1 0.2 ACC 1 2 3");
-        assert_eq!(s.rpy, None);
-        assert_eq!(s.acc, Some([1.0, 2.0, 3.0]));
+    fn a_status_cut_into_two_datagrams_merges_into_one() {
+        let mut status = Status::default();
+        status.merge(status_of(
+            "kind=status line=7 part=1/2 behavior=stand moving_to=rl_fcn",
+        ));
+        assert_eq!(status.state(), None, "the stop reason has not arrived yet");
+        status.merge(status_of(
+            "kind=status line=7 part=2/2 stop=- imu_health=ok",
+        ));
         assert_eq!(
-            w,
-            vec![ParseWarning::TooFewValues {
-                section: "IMU_RPY",
-                expected: 3,
-                got: 2
-            }]
+            status.state(),
+            Some(State {
+                behavior: "stand".into(),
+                moving_to: Some("rl_fcn".into()),
+                stop: "-".into(),
+            })
+        );
+        assert_eq!(status.imu_ok, Some(true));
+        // A later part that only carries the handover ending leaves the rest alone
+        status.merge(status_of("kind=status behavior=rl_fcn moving_to=-"));
+        let state = status.state().unwrap();
+        assert_eq!((state.behavior.as_str(), state.moving_to), ("rl_fcn", None));
+    }
+
+    #[test]
+    fn a_real_state_line() {
+        let s = sections_of(STATE);
+        assert_eq!(s.rpy, Some([-0.0035, -0.0029, -0.0213]));
+        assert_eq!(s.acc, Some([0.028, -0.034, 9.810]));
+        assert_eq!(s.joint_pos.unwrap()[2], 1.3194);
+        assert_eq!(s.joint_tau.unwrap()[11], -4.18);
+        assert_eq!(s.joint_temp, Some([0.0; NUM_DOF]), "unknown items read 0");
+        assert_eq!(s.joint_err, Some([0; NUM_DOF]));
+        assert_eq!(
+            s.battery,
+            Battery::default(),
+            "the BMS has reported nothing"
         );
     }
 
     #[test]
-    fn invalid_or_non_finite_token_skips_section() {
-        let (s, w) = sections("ACC 1 abc 3 OMEGA 1 inf 3 MODE_STATE 1.5 2");
-        assert_eq!((s.acc, s.omega, s.mode_state), (None, None, None));
-        assert_eq!(w.len(), 3);
-        assert_eq!(w[0].to_string(), "ACC: invalid token 'abc'");
+    fn a_list_of_the_wrong_length_or_with_junk_is_not_guessed() {
+        assert_eq!(sections_of("kind=state rpy=1,2").rpy, None);
+        assert_eq!(sections_of("kind=state rpy=1,2,3,4").rpy, None);
+        assert_eq!(sections_of("kind=state q=-").joint_pos, None);
+        assert_eq!(
+            sections_of("kind=state rpy=1,nan,x").rpy,
+            Some([1.0, 0.0, 0.0])
+        );
+        let battery = sections_of("kind=state soc=87.5 batt_v=50.1 batt_a=-3.2 batt_c=31").battery;
+        assert_eq!(
+            (
+                battery.soc,
+                battery.voltage,
+                battery.current,
+                battery.temperature
+            ),
+            (Some(87.5), Some(50.1), Some(-3.2), Some(31.0))
+        );
     }
 
     #[test]
-    fn extra_values_are_ignored() {
-        let (s, w) = sections("MODE_STATE 3 4 5");
-        assert!(w.is_empty());
-        assert_eq!(s.mode_state, Some([3, 4]));
+    fn a_state_line_cut_into_datagrams_publishes_nothing_from_a_part_without_its_main_list() {
+        // The controller cuts a long line between fields and every part says kind=state
+        let whole = sections_of(STATE);
+        assert!(whole.has_imu() && whole.has_joints());
+        let tail = sections_of("kind=state acc=0,0,9.8 fault=0,0,0,0,0,0,0,0,0,0,0,0 soc=80");
+        assert!(
+            !tail.has_imu(),
+            "no attitude: an imu message would be made up"
+        );
+        assert!(
+            !tail.has_joints(),
+            "no positions: 12 joints at 0 would be made up"
+        );
     }
 
     #[test]
-    fn unknown_tokens_only() {
-        let (s, w) = sections("HELLO 1 2 3");
-        assert_eq!(s, Sections::default());
-        assert!(w.is_empty());
+    fn only_a_refused_request_is_kept() {
+        assert_eq!(parse_telemetry(REQUEST_DONE), Telemetry::Other);
+        assert_eq!(
+            parse_telemetry(REQUEST_REFUSED),
+            Telemetry::Refused(
+                "當前行為還沒跑完準備動作，目標需要從站定的姿勢進來，等它跑完再切".into()
+            )
+        );
     }
 
     #[test]
-    fn identity_and_yaw_quaternion() {
-        assert_eq!(quaternion_from_rpy([0.0; 3]), [1.0, 0.0, 0.0, 0.0]);
-
-        let q = quaternion_from_rpy([0.0, 0.0, std::f32::consts::FRAC_PI_2]);
-        let h = std::f32::consts::FRAC_1_SQRT_2;
-        for (a, b) in q.iter().zip([h, 0.0, 0.0, h]) {
-            assert!((a - b).abs() < 1e-6, "{q:?}");
+    fn anything_else_is_other() {
+        for text in [
+            "",
+            "\n",
+            "kind=event name=x",
+            "garbage",
+            "kind",
+            "=",
+            "kind=state",
+        ] {
+            let reply = parse_telemetry(text);
+            if text == "kind=state" {
+                assert_eq!(reply, Telemetry::Sections(Sections::default()));
+            } else {
+                assert_eq!(reply, Telemetry::Other, "{text:?}");
+            }
         }
-    }
-
-    #[test]
-    fn scale_velocity_picks_gain_by_sign() {
-        let gains = VelocityGains {
-            forward: 1.0,
-            backward: 2.0,
-            left: 3.0,
-            right: 4.0,
-            angular_left: 5.0,
-            angular_right: 6.0,
-        };
-        assert_eq!(scale_velocity([1.0, 1.0, 1.0], &gains), (1.0, 3.0, 5.0));
-        assert_eq!(
-            scale_velocity([-1.0, -1.0, -1.0], &gains),
-            (-2.0, -4.0, -6.0)
-        );
-        // Zero is "positive": no sign flip and no NaN
-        assert_eq!(scale_velocity([0.0; 3], &gains), (0.0, 0.0, 0.0));
-        // Each axis picks independently
-        assert_eq!(scale_velocity([0.5, -0.5, 2.0], &gains), (0.5, -2.0, 10.0));
-    }
-
-    #[test]
-    fn commands() {
-        assert_eq!(
-            axes_command(0.5, -0.25, 1.0),
-            "AXES 0.500000 -0.250000 1.000000\n"
-        );
-        assert_eq!(policy_mode_command(2), "MODE 2\n");
-        assert_eq!(motion_key_command("0"), Some("MODE Z\n"));
-        assert_eq!(motion_key_command(ESTOP_KEY), Some("ESTOP\n"));
-        assert_eq!(motion_key_command("5"), Some("MODE M\n"));
-        assert_eq!(motion_key_command("6"), None);
-        assert_eq!(motion_key_command("mpc"), None);
     }
 }

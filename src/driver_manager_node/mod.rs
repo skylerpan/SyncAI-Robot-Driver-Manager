@@ -26,7 +26,7 @@ use telemetry::TelemetryWorker;
 
 /// The boundary between ROS 2 and the gait controller: nothing below this node is ROS.
 ///
-/// Both UDP sockets are opened during construction; if either fails an error is returned, so
+/// The UDP socket is opened during construction; if that fails an error is returned, so
 /// the node never comes up half-connected.
 ///
 /// Threading (mirrors the callback groups of the C++ version):
@@ -35,7 +35,7 @@ use telemetry::TelemetryWorker;
 /// |-------------------|---------------------------------------------------------------|
 /// | cmd_vel           | Its own rclrs Worker (its own thread)                         |
 /// | The four services | One shared Worker: serialized, but concurrent with cmd_vel    |
-/// | Telemetry receive | Its own std::thread, entirely outside the executor            |
+/// | Telemetry receive | Its own std::thread, outside the executor; ticks the commander |
 /// | Lidar / camera    | One Worker, only counting messages for the monitor            |
 /// | Status table      | Its own std::thread (`monitor`), reading `SensorHealth`       |
 ///
@@ -68,7 +68,8 @@ impl DriverManagerNode {
         let telemetry_session = UdpSession::listen(udp_config.telemetry_addr()?)
             .map_err(|e| format!("failed to open UDP telemetry socket: {e}"))?;
         let command_addr = udp_config.command_addr()?;
-        let command_session = UdpSession::connect(command_addr)
+        let command_session = telemetry_session
+            .reply_to(command_addr)
             .map_err(|e| format!("failed to open UDP command socket: {e}"))?;
 
         log_info!(
@@ -120,6 +121,7 @@ impl DriverManagerNode {
             telemetry_session,
             Publishers::create(&node)?,
             Arc::clone(&health),
+            Arc::clone(&command),
             node.get_clock(),
             node.logger().clone(),
         )?;

@@ -7,7 +7,7 @@ use ros_env::syncai_common::srv::{
 };
 use std::sync::Arc;
 
-use super::command::{CommandLink, SafetyLock};
+use super::command::{CommandLink, Intent, SafetyLock};
 use super::parameters::VelocityScale;
 use super::protocol;
 
@@ -42,7 +42,7 @@ impl Services {
             _set_policy: worker.create_service::<SetPolicyMode, _>(
                 "set_policy_mode",
                 |ctx: &mut ServiceContext, req: SetPolicyMode_Request| {
-                    ctx.command.send(&protocol::policy_mode_command(req.mode));
+                    ctx.command.set_policy(req.mode);
                     SetPolicyMode_Response {
                         success: true,
                         message: "Policy updated".into(),
@@ -80,29 +80,39 @@ fn set_motion_key(command: &CommandLink, safety: &SafetyLock, key: &str) -> SetM
         return response(false, "LOCKED".into());
     }
 
-    match protocol::motion_key_command(key) {
-        Some(wire) => {
-            command.send(wire);
-            if key == protocol::ESTOP_KEY {
-                response(true, "Emergency stop sent".into())
-            } else {
-                response(true, "Motion key sent".into())
-            }
-        }
-        None => response(false, format!("Unknown motion key '{key}'")),
+    // As before, success means the request was taken, not that the robot moved: what the
+    // commander could not send it logs
+    let intent = match key {
+        "0" => Intent::Stand,
+        "1" => Intent::Walk,
+        "2" => Intent::LieDown,
+        protocol::ESTOP_KEY => Intent::Estop,
+        "3" => return response(false, UNSUPPORTED_DAMPING.into()),
+        "5" => return response(false, UNSUPPORTED_MPC.into()),
+        _ => return response(false, format!("Unknown motion key '{key}'")),
+    };
+    command.intend(intent);
+    if key == protocol::ESTOP_KEY {
+        response(true, "Emergency stop sent".into())
+    } else {
+        response(true, "Motion key sent".into())
     }
 }
+
+const UNSUPPORTED_DAMPING: &str =
+    "Motion key 3 (damping) is not supported: this controller has no damping behavior";
+const UNSUPPORTED_MPC: &str =
+    "Motion key 5 (MPC) is not supported yet: this controller has no LMA behavior";
 
 /// `true` engages the lock, `false` releases it. Engaging only blocks control; unlike
 /// `SafetyLock::trigger` it sends no lie-down command. Setting the state it is already in is not
 /// an error, so `success` is always true and `message` says whether anything changed.
 ///
-/// Releasing also sends `RESET_SAFETY`, **every time**, whether or not this node's lock was
-/// engaged: the controller locks itself (ESTOP, damping, a lost-control judgement) without this
-/// node knowing, and before this nothing on the ROS side could release that lock, so the robot sat
-/// in damping until the controller was restarted. On a controller that is not locked the command
-/// is benign: RL / MPC / lying down ignore the target it sets, and it only zeroes the velocity the
-/// controller holds, which the next cmd_vel restores.
+/// Releasing also asks the commander to clear the controller's own stop, **every time**,
+/// whether or not this node's lock was engaged: the controller stops by itself (emergency
+/// stop, a device fault, a low battery) without this node's lock knowing. The commander sends
+/// `reset` or `resume` depending on why the controller stopped; a stop that cannot be released
+/// is logged there, and this still answers success as it always did.
 fn set_safety_lock(
     command: &CommandLink,
     safety: &SafetyLock,
@@ -117,12 +127,12 @@ fn set_safety_lock(
             "System was already locked."
         }
     } else {
-        // Reset the controller first, so no cmd_vel let through by the release below reaches a
-        // controller that is still forcing damping
-        command.send(protocol::RESET_SAFETY_COMMAND);
+        // Ask for the controller's stop to be cleared first; the commander holds cmd_vel
+        // back until that is over, so none let through by the release below gets ahead of it
+        command.intend(Intent::Unlock);
         log_info!(
             logger,
-            "[Safety] RESET_SAFETY sent; the controller waits for a stand command (motion key 0)"
+            "[Safety] Controller unlock requested; it waits for a stand command (motion key 0)"
         );
         if safety.release() {
             log_info!(logger, "[Safety] Safety lock released; control restored");
@@ -178,20 +188,29 @@ mod tests {
     use std::net::UdpSocket;
     use std::time::Duration;
 
+    use super::super::protocol::{ESTOP_LINE, LISTEN_LINE, RESET_LINE, RESUME_LINE, State};
     use super::super::session::UdpSession;
     use super::*;
 
-    /// A `CommandLink` connected to a loopback listener, plus the listener to read it from
-    fn loopback_link() -> (CommandLink, UdpSocket) {
+    const ASK_STAND: &str = "vel 0.000000 0.000000 0.000000\nstand\n";
+
+    /// A `CommandLink` connected to a loopback listener that plays the controller. The first
+    /// tick tells the commander the controller's state; its empty "listen" line is read off.
+    fn loopback_link(behavior: &str, stop: &str) -> (CommandLink, UdpSocket) {
         let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         listener
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
-        let session = UdpSession::connect(listener.local_addr().unwrap()).unwrap();
-        (
-            CommandLink::new(session, Arc::default(), Logger::default()),
-            listener,
-        )
+        let session = UdpSession::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let session = session.reply_to(listener.local_addr().unwrap()).unwrap();
+        let command = CommandLink::new(session, Arc::default(), Logger::default());
+        command.tick(Some(State {
+            behavior: behavior.into(),
+            moving_to: None,
+            stop: stop.into(),
+        }));
+        assert_eq!(recv(&listener), LISTEN_LINE);
+        (command, listener)
     }
 
     fn recv(listener: &UdpSocket) -> String {
@@ -207,41 +226,46 @@ mod tests {
 
     #[test]
     fn motion_key_is_sent_when_unlocked() {
-        let (command, listener) = loopback_link();
+        let (command, listener) = loopback_link("rest", "-");
         let safety = SafetyLock::default();
 
         let resp = set_motion_key(&command, &safety, "0");
         assert!(resp.success);
         assert_eq!(resp.message, "Motion key sent");
-        assert_eq!(recv(&listener), "MODE Z\n");
+        assert_eq!(recv(&listener), ASK_STAND);
 
         let resp = set_motion_key(&command, &safety, protocol::ESTOP_KEY);
         assert!(resp.success);
         assert_eq!(resp.message, "Emergency stop sent");
-        assert_eq!(recv(&listener), "ESTOP\n");
+        assert_eq!(recv(&listener), ESTOP_LINE);
     }
 
     #[test]
-    fn unknown_motion_key_sends_nothing() {
-        let (command, listener) = loopback_link();
+    fn unknown_and_unsupported_motion_keys_send_nothing() {
+        let (command, listener) = loopback_link("rest", "-");
         let safety = SafetyLock::default();
 
         let resp = set_motion_key(&command, &safety, "9");
         assert!(!resp.success);
         assert_eq!(resp.message, "Unknown motion key '9'");
+        for (key, message) in [("3", UNSUPPORTED_DAMPING), ("5", UNSUPPORTED_MPC)] {
+            let resp = set_motion_key(&command, &safety, key);
+            assert!(!resp.success);
+            assert_eq!(resp.message, message);
+        }
         assert_nothing_received(&listener);
     }
 
     #[test]
     fn safety_lock_lies_down_once_and_only_lets_estop_through() {
-        let (command, listener) = loopback_link();
+        let (command, listener) = loopback_link("stand", "-");
         let safety = SafetyLock::default();
         let logger = Logger::default();
 
         safety.trigger("test", &command, &logger);
         safety.trigger("test again", &command, &logger);
         assert!(safety.is_engaged());
-        assert_eq!(recv(&listener), protocol::LIE_DOWN_COMMAND);
+        assert_eq!(recv(&listener), "vel 0.000000 0.000000 0.000000\nrest\n");
         assert_nothing_received(&listener);
 
         let resp = set_motion_key(&command, &safety, "1");
@@ -251,22 +275,20 @@ mod tests {
 
         let resp = set_motion_key(&command, &safety, protocol::ESTOP_KEY);
         assert!(resp.success);
-        assert_eq!(recv(&listener), "ESTOP\n");
+        assert_eq!(recv(&listener), ESTOP_LINE);
 
         assert!(safety.release());
         assert!(!safety.release());
-        assert!(set_motion_key(&command, &safety, "1").success);
-        assert_eq!(recv(&listener), "MODE C\n");
     }
 
     #[test]
-    fn set_safety_lock_engages_silently_and_releases_with_a_controller_reset() {
-        let (command, listener) = loopback_link();
+    fn set_safety_lock_engages_silently_and_releases_with_a_controller_unlock() {
+        let (command, listener) = loopback_link("rest", "hardware");
         let safety = SafetyLock::default();
         let logger = Logger::default();
 
-        // Releasing while this node is not locked still resets the controller, which may have
-        // locked itself
+        // Releasing while this node is not locked still clears the controller, which may have
+        // stopped by itself
         let resp = set_safety_lock(&command, &safety, &logger, false);
         assert!(resp.success);
         assert_eq!(
@@ -274,7 +296,7 @@ mod tests {
             "Controller reset. Send motion key 0 to stand up."
         );
         assert!(!safety.is_engaged());
-        assert_eq!(recv(&listener), "RESET_SAFETY\n");
+        assert_eq!(recv(&listener), RESET_LINE);
 
         let resp = set_safety_lock(&command, &safety, &logger, true);
         assert!(resp.success);
@@ -286,7 +308,7 @@ mod tests {
         assert_eq!(resp.message, "System was already locked.");
         assert!(safety.is_engaged());
 
-        // Engaging from outside sends no lie-down, but still gates motion keys
+        // Engaging from outside sends nothing, but still gates motion keys
         assert!(!set_motion_key(&command, &safety, "1").success);
         assert_nothing_received(&listener);
 
@@ -297,7 +319,14 @@ mod tests {
             "Safety lock released and controller reset. Send motion key 0 to stand up."
         );
         assert!(!safety.is_engaged());
-        assert_eq!(recv(&listener), "RESET_SAFETY\n");
+        assert_eq!(recv(&listener), RESET_LINE);
         assert_nothing_received(&listener);
+    }
+
+    #[test]
+    fn unlocking_an_operator_stop_sends_resume() {
+        let (command, listener) = loopback_link("rest", "operator");
+        set_safety_lock(&command, &SafetyLock::default(), &Logger::default(), false);
+        assert_eq!(recv(&listener), RESUME_LINE);
     }
 }

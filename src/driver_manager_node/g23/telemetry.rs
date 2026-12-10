@@ -129,6 +129,11 @@ struct TelemetryLoop {
     link: stream::Link,
 }
 
+/// What the controller is doing is no longer known; what it said of its devices still is.
+fn forget_state(status: &mut Status) {
+    (status.behavior, status.moving_to, status.stop) = (None, None, None);
+}
+
 fn is_fresh(stream_at: Option<Instant>, now: Instant) -> bool {
     stream_at.is_some_and(|at| now.duration_since(at) < STREAM_FRESH)
 }
@@ -301,14 +306,24 @@ impl TelemetryLoop {
                 data.joint_count
             );
         }
-        let has_state = data.status.behavior.is_some();
+        if data.status.behavior.is_some() {
+            self.status_at = Some(now);
+        } else {
+            // The controller leaves its state out when it stopped for a reason this protocol
+            // version has no code for: not known this round, never taken from an older one
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] The sensor stream carries no state this node understands (is the \
+                 controller newer than protocol v{}.{}?): mode reports motion 8 and motion \
+                 keys are not sent",
+                stream::VERSION_MAJOR,
+                stream::VERSION_MINOR
+            );
+            forget_state(&mut self.status);
+        }
         self.status.merge(data.status);
         self.publish_sections(&data.sections);
-        // `mode` only from a datagram that carries the state, never repeated from an older one
-        if has_state {
-            self.status_at = Some(now);
-            self.publish_mode();
-        }
+        self.publish_mode();
     }
 
     fn publish_battery(&self, reading: &protocol::Battery) {

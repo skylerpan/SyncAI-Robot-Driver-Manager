@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rclrs::*;
+use ros_env::builtin_interfaces::msg::Time as TimeMsg;
 use ros_env::sensor_msgs::msg::BatteryState;
 use ros_env::std_msgs::msg::Int32MultiArray;
 use ros_env::syncai_common::msg::{IMUState, MotorState, MotorStates};
@@ -117,6 +118,28 @@ fn fresh(status: &mut Status, heard_at: &mut Option<Instant>, now: Instant) -> b
     true
 }
 
+/// A value the BMS did not report is NaN (BatteryState's convention for "unmeasured"), and
+/// without the current the supply status is unknown, not idle.
+fn battery_state(reading: &protocol::Battery, stamp: TimeMsg) -> BatteryState {
+    let or_nan = |value: Option<f32>| value.unwrap_or(f32::NAN);
+    let battery = battery::Battery {
+        voltage: or_nan(reading.voltage),
+        current: or_nan(reading.current),
+        soc: or_nan(reading.soc),
+        temperature: or_nan(reading.temperature),
+        charge_state: ChargeState::from_current(or_nan(reading.current)),
+        // The controller reports only the lowest cell voltage, so there is no per-cell list
+        cells: None,
+        charge: None,
+        design_capacity: None,
+    };
+    let mut msg = battery::battery_state_msg(&battery, stamp);
+    if reading.current.is_none() {
+        msg.power_supply_status = BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    }
+    msg
+}
+
 /// Whether something sent every `period` is due at `now`. The deadline steps by whole periods,
 /// not from the moment of sending, so jitter in the telemetry spacing does not stretch every
 /// period to the sample after it (below 20 Hz); after a gap longer than a period (no telemetry)
@@ -183,25 +206,8 @@ impl TelemetryLoop {
         }
     }
 
-    /// A value the BMS did not report is NaN (BatteryState's convention for "unmeasured"), and
-    /// without the current the supply status is unknown, not idle.
     fn publish_battery(&self, reading: &protocol::Battery) {
-        let or_nan = |value: Option<f32>| value.unwrap_or(f32::NAN);
-        let battery = battery::Battery {
-            voltage: or_nan(reading.voltage),
-            current: or_nan(reading.current),
-            soc: or_nan(reading.soc),
-            temperature: or_nan(reading.temperature),
-            charge_state: ChargeState::from_current(or_nan(reading.current)),
-            // The controller reports only the lowest cell voltage, so there is no per-cell list
-            cells: None,
-            charge: None,
-            design_capacity: None,
-        };
-        let mut msg = battery::battery_state_msg(&battery, battery::stamp_now(&self.clock));
-        if reading.current.is_none() {
-            msg.power_supply_status = BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
-        }
+        let msg = battery_state(reading, battery::stamp_now(&self.clock));
         self.publish(&self.publishers.battery_state, msg, "battery_state");
     }
 

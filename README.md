@@ -414,11 +414,10 @@ table is on `Commander`.
   controller's port was unreachable a moment before (a connected UDP socket reports that on the
   next send), the unlock does nothing and a WARN follows a second later: ask again.
 * An unlock that arrives right after an emergency stop, before the controller's status shows
-  the stop (about one status period), finds the controller "running" and sends nothing, and it
+  the stop (about one status period), finds the controller "running" and sends only a zero velocity, and it
   also ends the emergency stop's repeats. The controller is stopped all the same: unlock again.
-* An unlock forgets a cmd_vel that was being forwarded without sending its zero; if cmd_vel
-  stops at that very moment the controller's own 500 ms timeout ends it instead of this node's
-  300 ms.
+* An unlock on a controller that is not stopped sends one zero velocity, as a release always
+  has: a cmd_vel from before it does not go on by itself, and the next cmd_vel restores it.
 
 **Expected in the controller's log.** While the robot stands up (about 3 s) this node asks for
 the locomotion behavior every 250 ms and the controller refuses each time, logging one WARN per
@@ -663,6 +662,10 @@ Distros that `ros2_rust` currently ships a `.repos` file for: `humble`, `jazzy`,
   An earlier `SafetyLock::trigger` (engage, then lie down) had no caller and sent the G23's
   lie-down command directly; it was removed, and a trigger written now should go through `set_motion_key`'s
   path so it works on either robot.
+* **The G23's commander has no thread of its own**: the zero velocity 300 ms after cmd_vel stops,
+  an emergency stop's repeats and a motion key's next step all run on the telemetry thread's
+  ticks. If that thread ended, only what each call sends at once would still go out, and the
+  controller's own 500 ms velocity timeout would be what stops the robot.
 * All nodes currently run in the same container. If they are split into several containers later,
   they must share a Docker network and the same `ROS_DOMAIN_ID`.
 * No GUI (RViz / rqt). Using one needs X11 forwarding set up separately (XQuartz on macOS).

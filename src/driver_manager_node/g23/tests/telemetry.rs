@@ -39,3 +39,32 @@ fn a_status_is_forgotten_once_and_only_after_the_controller_goes_quiet() {
     );
     assert!(fresh(&mut Status::default(), &mut None, t0));
 }
+
+#[test]
+fn battery_values_the_bms_did_not_report_are_nan_and_the_status_follows_the_current() {
+    let msg = battery_state(&protocol::Battery::default(), TimeMsg::default());
+    assert!(msg.voltage.is_nan() && msg.current.is_nan());
+    assert!(msg.percentage.is_nan() && msg.temperature.is_nan());
+    assert_eq!(
+        msg.power_supply_status,
+        BatteryState::POWER_SUPPLY_STATUS_UNKNOWN
+    );
+    assert!(msg.cell_voltage.is_empty());
+
+    let reading = protocol::Battery {
+        voltage: Some(50.1),
+        current: Some(-3.2),
+        soc: Some(87.5),
+        temperature: Some(31.0),
+    };
+    let msg = battery_state(&reading, TimeMsg::default());
+    assert_eq!(
+        (msg.voltage, msg.current, msg.temperature),
+        (50.1, -3.2, 31.0)
+    );
+    assert_eq!(msg.percentage, 0.875);
+    assert_eq!(
+        msg.power_supply_status,
+        BatteryState::POWER_SUPPLY_STATUS_DISCHARGING
+    );
+}

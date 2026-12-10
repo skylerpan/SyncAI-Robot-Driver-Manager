@@ -100,3 +100,7 @@ pub fn stamp_now(clock: &Clock) -> TimeMsg {
         nanosec: nsec.rem_euclid(1_000_000_000) as u32,
     }
 }
+
+#[cfg(test)]
+#[path = "tests/battery.rs"]
+mod tests;

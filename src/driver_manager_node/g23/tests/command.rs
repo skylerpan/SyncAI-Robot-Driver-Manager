@@ -437,13 +437,18 @@ fn unlock_without_the_stop_reason_sends_reset_then_resume_once_each() {
 }
 
 #[test]
-fn unlock_on_a_running_controller_sends_nothing_and_drops_a_stale_cmd_vel() {
+fn unlock_on_a_running_controller_zeroes_the_velocity_once() {
     let t0 = Instant::now();
     let mut c = commander(running("rl_fcn"), t0);
     c.intend(Intent::Velocity([0.5, 0.0, 0.0]), 0, t0);
-    assert_eq!(c.intend(Intent::Unlock, 0, t0 + ms(10)), Output::default());
-    // The cmd_vel from before the unlock is not zeroed later as if it were still current
+    let out = c.intend(Intent::Unlock, 0, t0 + ms(10));
+    assert_eq!(out.line.as_deref(), Some(ZERO));
+    assert_eq!(out.warning, None);
+    // Zeroed at the unlock, so not again when the cmd_vel from before it times out
     assert_eq!(c.tick(running("rl_fcn"), 0, t0 + ms(400)).line, None);
+    // Whether or not a cmd_vel was being forwarded
+    let mut c = commander(running("stand"), t0);
+    assert_eq!(c.intend(Intent::Unlock, 0, t0).line.as_deref(), Some(ZERO));
 }
 
 #[test]
@@ -462,9 +467,9 @@ fn unlock_ends_an_emergency_stop_s_repeats() {
     c.intend(Intent::Estop, 0, t0);
     let stopped = state("rest", None, "operator");
     assert_eq!(
-        c.intend(Intent::Unlock, 0, t0 + ms(10)).line,
-        None,
-        "not stopped yet"
+        c.intend(Intent::Unlock, 0, t0 + ms(10)).line.as_deref(),
+        Some(ZERO),
+        "not stopped yet: only the velocity is zeroed"
     );
     c.tick(stopped.clone(), 0, t0 + ms(30));
     assert_eq!(

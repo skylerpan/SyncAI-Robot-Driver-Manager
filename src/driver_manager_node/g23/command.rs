@@ -19,7 +19,7 @@ const UNSUPPORTED_DAMPING: &str =
 const UNSUPPORTED_MPC: &str =
     "Motion key 5 (MPC) is not supported yet: this controller has no LMA behavior";
 
-/// Sends ASCII commands to the gait controller. cmd_vel and the services, and the telemetry
+/// Sends text commands to the motor controller. cmd_vel and the services, and the telemetry
 /// thread's ticks, all pass through the [`Commander`] under one lock, so what goes out is always
 /// its decision and no two writers interleave.
 ///
@@ -212,6 +212,8 @@ enum Goal {
 /// * cmd_vel is forwarded only when nothing else is going on: not during a goal, an unlock, an
 ///   emergency stop or a controller stop. A velocity datagram would replace the pending request.
 /// * An emergency stop is sent at once, then repeated until the controller reports a stop.
+/// * An unlock on a controller that is not stopped sends one zero velocity, so no cmd_vel from
+///   before it goes on by itself.
 /// * An unlock sends `resume` (repeated) or `reset` depending on why the controller stopped.
 ///   `reset` is sent **once per unlock**: each one makes the controller clear and re-enable
 ///   every motor, so repeating it "until it works" hammers the motors while a fault is still
@@ -258,6 +260,11 @@ impl Commander {
                 self.unlock_until = Some(now + CLEAR_DEADLINE);
                 (self.reset_sent, self.resume_sent, self.ask_at) = (false, false, None);
                 out = self.step(policy, now);
+                // No stop to clear: a release still zeroes the velocity the controller holds,
+                // as it always has, so a cmd_vel from before it does not go on by itself
+                if self.unlock_until.is_none() && !self.is_stopped() && self.state.is_some() {
+                    out.line = Some(vel_line([0.0; 3]));
+                }
             }
             Intent::PolicyChanged => {
                 let other = self.state.as_ref().is_some_and(|state| {

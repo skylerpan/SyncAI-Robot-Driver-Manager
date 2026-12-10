@@ -1,9 +1,11 @@
 //! The G23 quadruped: its motor controller's text protocol over one UDP socket (command lines
-//! out, `key=value` replies back to the address they came from).
+//! out, `key=value` replies back to the address they came from), and on the same socket the
+//! controller's binary sensor stream (`stream`).
 
 pub mod command;
 pub mod parameters;
 pub mod protocol;
+pub mod stream;
 pub mod telemetry;
 
 use std::error::Error;
@@ -53,9 +55,9 @@ pub fn open(
     // One socket, two handles: the controller answers the address a command came from, so
     // commands leave from the socket its replies arrive on
     let command_addr = parameters.command_addr()?;
+    // Not connected: the sensor stream arrives from another port of the controller
     let command_socket = telemetry_socket
-        .connect(command_addr)
-        .and_then(|()| telemetry_socket.try_clone())
+        .try_clone()
         .map_err(|e| format!("failed to open UDP command socket: {e}"))?;
     let command = Arc::new(CommandLink::new(
         command_socket,
@@ -89,6 +91,7 @@ pub fn open(
     });
     let telemetry = telemetry::spawn(
         telemetry_socket,
+        parameters.stream_addr()?,
         Publishers::create(node)?,
         Arc::clone(health),
         command,

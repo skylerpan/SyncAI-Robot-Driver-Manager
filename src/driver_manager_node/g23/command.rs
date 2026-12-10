@@ -28,7 +28,7 @@ const UNSUPPORTED_MPC: &str =
 /// watches. Every send, and every local failure, is counted in `health` for the monitor's
 /// command row.
 pub struct CommandLink {
-    /// Connected to `target`, and a second handle on the socket the telemetry thread receives
+    /// A second handle on the socket the telemetry thread receives
     /// on: the controller answers the address a command came from
     socket: UdpSocket,
     target: SocketAddr,
@@ -57,8 +57,13 @@ impl CommandLink {
         }
     }
 
+    /// Where the commands go, and the only address text replies are taken from.
+    pub fn target(&self) -> SocketAddr {
+        self.target
+    }
+
     fn send(&self, command: &str) {
-        let result = self.socket.send(command.as_bytes());
+        let result = self.socket.send_to(command.as_bytes(), self.target);
         self.health.record_command(result.is_ok());
         if let Err(e) = result {
             log_warn!(

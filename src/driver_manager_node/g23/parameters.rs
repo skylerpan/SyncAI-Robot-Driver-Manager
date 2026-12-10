@@ -84,6 +84,7 @@ pub struct G23Parameters {
     pub telemetry_recv_port: ReadOnlyParameter<i64>,
     pub command_target_ip: ReadOnlyParameter<Arc<str>>,
     pub command_target_port: ReadOnlyParameter<i64>,
+    pub stream_handshake_port: ReadOnlyParameter<i64>,
 }
 
 impl G23Parameters {
@@ -113,6 +114,12 @@ impl G23Parameters {
                 40020,
                 "controller port to send command to",
             )?,
+            stream_handshake_port: read_only_port(
+                node,
+                "stream_handshake_port",
+                40040,
+                "controller port that takes the sensor stream's hello",
+            )?,
         })
     }
 
@@ -121,6 +128,15 @@ impl G23Parameters {
             "telemetry_recv",
             &self.telemetry_recv_ip.get(),
             self.telemetry_recv_port.get(),
+        )
+    }
+
+    /// Where the hellos go and where the sensor stream comes from.
+    pub fn stream_addr(&self) -> Result<SocketAddr, Box<dyn Error>> {
+        socket_addr(
+            "stream_handshake",
+            &self.command_target_ip.get(),
+            self.stream_handshake_port.get(),
         )
     }
 

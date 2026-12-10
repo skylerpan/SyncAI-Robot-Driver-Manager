@@ -68,3 +68,11 @@ fn battery_values_the_bms_did_not_report_are_nan_and_the_status_follows_the_curr
         BatteryState::POWER_SUPPLY_STATUS_DISCHARGING
     );
 }
+
+#[test]
+fn text_values_are_published_only_while_the_stream_is_not_fresh() {
+    let t0 = Instant::now();
+    assert!(!is_fresh(None, t0));
+    assert!(is_fresh(Some(t0), t0 + ms(99)));
+    assert!(!is_fresh(Some(t0), t0 + ms(100)));
+}

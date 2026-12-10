@@ -123,13 +123,12 @@ fn set_motion_key(
 /// robot nothing, not even a lie-down. Setting the state it is already in is not an error, so
 /// `success` is always true and `message` says whether anything changed.
 ///
-/// Releasing also resets the controller's own lock where the robot has one (the G23's
-/// `RESET_SAFETY`; the M20 has none and is sent nothing), **every time**, whether or not this
-/// node's lock was engaged: the controller locks itself (ESTOP, damping, a lost-control
-/// judgement) without this node knowing, and before this nothing on the ROS side could release
-/// that lock, so the robot sat in damping until the controller was restarted. On a controller
-/// that is not locked the command is benign: RL / MPC / lying down ignore the target it sets, and
-/// it only zeroes the velocity the controller holds, which the next cmd_vel restores.
+/// Releasing also clears the controller's own stop where the robot has one (the G23's commander
+/// sends `reset` or `resume`, depending on why the controller stopped; the M20 has none and is
+/// sent nothing), **every time**, whether or not this node's lock was engaged: the controller
+/// stops by itself (an emergency stop, a device fault, a low battery) without this node's lock
+/// knowing. On a controller that is not stopped nothing is sent. A stop that cannot be released
+/// is logged by the driver, and this still answers success.
 fn set_safety_lock(
     driver: &dyn RobotDriver,
     safety: &SafetyLock,
@@ -144,8 +143,8 @@ fn set_safety_lock(
             "System was already locked."
         }
     } else {
-        // Reset the controller first, so no cmd_vel let through by the release below reaches a
-        // controller that is still forcing damping
+        // Clear the controller's stop first: the G23's commander holds cmd_vel back until that
+        // is over, so none let through by the release below gets ahead of it
         let controller_reset = driver.reset_safety();
         let released = safety.release();
         if released {

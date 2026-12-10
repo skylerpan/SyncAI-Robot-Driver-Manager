@@ -11,7 +11,7 @@
 # period and timeouts). What belongs to one model is in
 # params/models/<robot_model>.yaml, which the launch loads after this file.
 # Run without the launch (or with this file alone), a G23 comes up on its code
-# defaults — telemetry 0.0.0.0:50012 and every scale 1.0 — which do NOT match
+# defaults — telemetry 0.0.0.0:40041 and every scale 1.0 — which do NOT match
 # robot01.
 /**:
   ros__parameters:

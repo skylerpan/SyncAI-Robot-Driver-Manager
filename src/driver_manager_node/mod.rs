@@ -34,8 +34,8 @@ const LOG_THROTTLE: Duration = Duration::from_secs(1);
 /// The boundary between ROS 2 and the gait controller: nothing below this node is ROS.
 ///
 /// The `robot_protocol` parameter picks the robot, and with it the `RobotDriver` behind cmd_vel
-/// and the services: the G23 gait controller (`g23`: two UDP sockets, telemetry in, ASCII
-/// commands out), a DEEP Robotics Lynx M20 (`m20`: one `M20Link`) or a DEEP Robotics Lite3
+/// and the services: the G23 motor controller (`g23`: one UDP socket, text commands out
+/// and its replies back), a DEEP Robotics Lynx M20 (`m20`: one `M20Link`) or a DEEP Robotics Lite3
 /// (`lite3`: one `Lite3Link`). Every socket is opened
 /// during construction; if any fails an error is returned, so the node never comes up
 /// half-connected.
@@ -47,7 +47,8 @@ const LOG_THROTTLE: Duration = Duration::from_secs(1);
 /// |-------------------|---------------------------------------------------------------|
 /// | cmd_vel           | Its own rclrs Worker (its own thread)                         |
 /// | The four services | One shared Worker: serialized, but concurrent with cmd_vel    |
-/// | Telemetry receive | Its own std::thread, entirely outside the executor (G23 only) |
+/// | Telemetry receive | Its own std::thread, outside the executor; it also ticks the   |
+/// |                   | commander every 50 ms (G23 only)                              |
 /// | M20 send / recv   | Two std::threads in `M20Link` (M20 only)                      |
 /// | M20 battery       | Its own Worker: /BATTERY_DATA -> battery_state (M20 only)     |
 /// | Lite3 send / recv | Two std::threads in `Lite3Link` (Lite3 only)                  |
@@ -56,7 +57,9 @@ const LOG_THROTTLE: Duration = Duration::from_secs(1);
 ///
 /// `SensorHealth` is the one piece of state all of them share: the telemetry thread, the
 /// command link (from cmd_vel and the services) and the sensor worker write it, and the monitor
-/// thread reads it to print the stdout status table.
+/// thread reads it to print the stdout status table. On the G23 the `CommandLink` (one lock
+/// around the commander) is the only thing that sends to the controller: cmd_vel, the services
+/// and the telemetry thread's ticks all go through it.
 pub struct DriverManagerNode {
     // Fields drop in declaration order. The monitor thread and the robot's own background work
     // (the G23's telemetry thread, the M20's battery forwarder) go first, so they are stopped

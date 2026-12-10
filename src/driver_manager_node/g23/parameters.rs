@@ -34,7 +34,7 @@ impl VelocityScale {
                     lower: Some(0.0),
                     ..Default::default()
                 })
-                .description("cmd_vel -> AXES velocity correction gain, >= 0.0")
+                .description("cmd_vel velocity correction gain, >= 0.0")
                 .mandatory()
         };
 
@@ -77,7 +77,7 @@ impl VelocityScale {
     }
 }
 
-/// The G23 gait controller's UDP endpoints. They cannot change once the sockets are open, so
+/// The G23 motor controller's UDP endpoints. They cannot change once the socket is open, so
 /// they are read-only.
 pub struct G23Parameters {
     pub telemetry_recv_ip: ReadOnlyParameter<Arc<str>>,
@@ -98,7 +98,7 @@ impl G23Parameters {
             telemetry_recv_port: read_only_port(
                 node,
                 "telemetry_recv_port",
-                50012,
+                40041,
                 "local port to receive telemetry on",
             )?,
             command_target_ip: read_only_text(
@@ -110,7 +110,7 @@ impl G23Parameters {
             command_target_port: read_only_port(
                 node,
                 "command_target_port",
-                50051,
+                40020,
                 "controller port to send command to",
             )?,
         })

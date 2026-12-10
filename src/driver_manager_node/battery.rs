@@ -1,5 +1,5 @@
 //! The robot's battery as this node reports it: one `Battery` reading from either robot's
-//! source (the G23's `BMS_V2` telemetry, the M20's `/BATTERY_DATA`), and the one
+//! source (the G23's `kind=state` replies, the M20's `/BATTERY_DATA`), and the one
 //! `battery_state` message and publisher both are published through.
 
 use rclrs::*;

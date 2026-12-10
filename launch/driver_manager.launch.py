@@ -70,7 +70,7 @@ def model_params_file(model: str) -> str:
     what every model shares (the sensor monitor); everything that is one robot's is in its file.
 
     Nothing falls back, as in the workspace's own launches: without its file a robot would come
-    up on the code defaults (telemetry 0.0.0.0:50012, every scale 1.0), bind and look healthy,
+    up on the code defaults (telemetry 0.0.0.0:40041, every scale 1.0), bind and look healthy,
     and never hear its controller.
     """
     path = os.path.join(

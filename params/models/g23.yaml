@@ -9,12 +9,14 @@
     robot_protocol: "g23"
 
     # --- UDP session with the robot controller ---
-    # Local interface/port the node binds to receive telemetry datagrams.
+    # One socket: bound to telemetry_recv_*, connected to command_target_*.
+    # Commands leave from the local address, and the controller sends its text
+    # replies back to it (it answers whoever spoke to it last).
     telemetry_recv_ip: "192.168.1.103"
-    telemetry_recv_port: 50010
-    # Remote controller endpoint that outbound command datagrams are sent to.
+    telemetry_recv_port: 40041
+    # The controller's text operator port.
     command_target_ip: "192.168.1.120"
-    command_target_port: 50051
+    command_target_port: 40020
 
     # --- Sensor monitor's lidar row ---
     # The G23's Livox driver publishes CustomMsg (xfer_format 1) on livox/lidar
@@ -29,7 +31,7 @@
 
     # --- Per-direction velocity-scale correction ---
     # The gait controller under-tracks cmd_vel, so each axis is multiplied by its
-    # direction's gain before the AXES datagram goes out. Forward and turn come
+    # direction's gain before the vel line goes out. Forward and turn come
     # from two navigation runs on robot01 and are a working correction, not a
     # calibration: the runs do not agree with each other (README, "The G23's
     # velocity scales", has them and the sweep that would settle it). Keep the

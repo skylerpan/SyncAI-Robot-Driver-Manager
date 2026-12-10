@@ -1,5 +1,5 @@
-//! The G23 quadruped: its gait controller's ASCII protocol over two UDP sockets (commands out,
-//! telemetry in).
+//! The G23 quadruped: its motor controller's text protocol over one UDP socket (command lines
+//! out, `key=value` replies back to the address they came from).
 
 pub mod command;
 pub mod parameters;
@@ -19,26 +19,26 @@ use command::CommandLink;
 use parameters::{G23Parameters, VelocityScale};
 use telemetry::Publishers;
 
-/// The G23 behind the ROS interface: every call is one ASCII command on the command socket.
+/// The G23 behind the ROS interface: every call is an intent handed to the commander
+/// (`command::Commander`), which decides the line that goes out.
 ///
-/// Nothing here stops the robot when cmd_vel stops: each cmd_vel is forwarded once, and whether
-/// the robot halts without one is up to the controller's own timeout (the M20's link has a
-/// watchdog of its own, `m20::link::M20Link`).
+/// When cmd_vel stops coming the commander sends one zero velocity after 300 ms; the
+/// controller's own timeout is 500 ms.
 pub struct G23Driver {
-    command: CommandLink,
+    command: Arc<CommandLink>,
     /// `scale_*`: read on every cmd_vel, set by `set_speed_scale` or `ros2 param set`
     scale: VelocityScale,
     logger: Logger,
 }
 
-/// What a G23 keeps alive besides its driver: the telemetry thread (which owns the telemetry
-/// socket and the publishers) and the endpoint parameters, which are undeclared when dropped.
+/// What a G23 keeps alive besides its driver: the telemetry thread (which owns its handle on
+/// the socket and the publishers) and the endpoint parameters, which are undeclared when dropped.
 pub struct Background {
     _telemetry: BackgroundThread,
     _parameters: G23Parameters,
 }
 
-/// Declares the G23's parameters, opens both sockets and starts the telemetry thread. Any
+/// Declares the G23's parameters, opens the socket and starts the telemetry thread. Any
 /// failure is returned with nothing left running.
 pub fn open(
     node: &Node,
@@ -50,9 +50,19 @@ pub fn open(
     let telemetry_addr = parameters.telemetry_addr()?;
     let telemetry_socket = UdpSocket::bind(telemetry_addr)
         .map_err(|e| format!("failed to open UDP telemetry socket: {e}"))?;
+    // One socket, two handles: the controller answers the address a command came from, so
+    // commands leave from the socket its replies arrive on
     let command_addr = parameters.command_addr()?;
-    let command = CommandLink::connect(command_addr, Arc::clone(health), node.logger().clone())
+    let command_socket = telemetry_socket
+        .connect(command_addr)
+        .and_then(|()| telemetry_socket.try_clone())
         .map_err(|e| format!("failed to open UDP command socket: {e}"))?;
+    let command = Arc::new(CommandLink::new(
+        command_socket,
+        command_addr,
+        Arc::clone(health),
+        node.logger().clone(),
+    ));
     log_info!(
         node.logger(),
         "[DriverManagerNode] G23: telemetry on {}, command to {}",
@@ -73,7 +83,7 @@ pub fn open(
     );
 
     let driver = Arc::new(G23Driver {
-        command,
+        command: Arc::clone(&command),
         scale,
         logger: node.logger().clone(),
     });
@@ -81,6 +91,7 @@ pub fn open(
         telemetry_socket,
         Publishers::create(node)?,
         Arc::clone(health),
+        command,
         node.get_clock(),
         node.logger().clone(),
     )?;
@@ -97,29 +108,31 @@ pub fn open(
 impl RobotDriver for G23Driver {
     fn set_velocity(&self, vx: f64, vy: f64, wz: f64) {
         let (vx, vy, wz) = protocol::scale_velocity([vx, vy, wz], &self.scale.gains());
-        self.command.axes(vx, vy, wz);
+        self.command.velocity([vx, vy, wz]);
     }
 
     fn send_motion_key(&self, key: &str) -> Result<(), String> {
         self.command.motion_key(key)
     }
 
-    /// Any `mode` goes out: the controller owns the list of its RL policies
+    /// Any `mode` is taken: 1 is HIMLoco and everything else PPO (`protocol::locomotion_for`)
     fn set_policy_mode(&self, mode: u8) -> Result<String, String> {
-        self.command.policy_mode(mode);
+        self.command.set_policy(mode);
         Ok("Policy updated".into())
     }
 
-    /// A policy index goes out under the lock too, as it always has on the G23
+    /// A policy index is taken under the lock too, as it always has been on the G23
     fn locks_policy_mode(&self) -> bool {
         false
     }
 
+    /// Always true: what the controller needs (`reset`, `resume`, or nothing) is the
+    /// commander's to find out from its status
     fn reset_safety(&self) -> bool {
-        self.command.reset_safety();
+        self.command.unlock();
         log_info!(
             &self.logger,
-            "[Safety] RESET_SAFETY sent; the controller waits for a stand command (motion key 0)"
+            "[Safety] Controller unlock requested; it waits for a stand command (motion key 0)"
         );
         true
     }

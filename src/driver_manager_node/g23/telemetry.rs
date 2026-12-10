@@ -1,5 +1,5 @@
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -18,6 +18,7 @@ use super::super::health::SensorHealth;
 use super::super::udp;
 use super::command::CommandLink;
 use super::protocol::{self, JOINT_NAMES, NUM_DOF, Sections, Status, Telemetry};
+use super::stream;
 
 // Sleeps in the kernel's recv while idle, but wakes every 50 ms to tick the commander (its
 // repeats and timeouts) and to check `running`. Shorter than `udp::RECV_TIMEOUT`, which only
@@ -31,10 +32,14 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(2500);
 // message: syncai_robot_state folds it into a 1 Hz RobotState and the backend into a joint
 // pose for the console's 3D model. motor_states_low_rate carries every telemetry joint section
 // that falls due on this period (20 Hz) for them. The controller's text replies are 20 Hz
-// themselves, so today the two topics carry the same messages; the name and the limit stay
-// for the subscribers.
+// themselves, so without the sensor stream the two topics carry the same messages.
 const MOTOR_STATES_LOW_RATE_PERIOD: Duration = Duration::from_millis(50);
 const BATTERY_PERIOD: Duration = Duration::from_secs(1);
+// The controller stops the sensor stream 10 s after the last hello
+const HELLO_PERIOD: Duration = Duration::from_secs(1);
+// The stream is 200 Hz. While a datagram of it is younger than this the text replies' values
+// are not published, so a topic never carries two sources in turn.
+const STREAM_FRESH: Duration = Duration::from_millis(100);
 
 /// What the telemetry thread publishes, all of it the G23's: an M20 has none of these topics but
 /// `battery_state`, which its battery forwarder publishes.
@@ -70,6 +75,7 @@ impl Publishers {
 /// that handle (the `CommandLink` holds the other one).
 pub fn spawn(
     socket: UdpSocket,
+    stream_addr: SocketAddr,
     publishers: Publishers,
     health: Arc<SensorHealth>,
     command: Arc<CommandLink>,
@@ -87,6 +93,10 @@ pub fn spawn(
         status_at: None,
         low_rate_due: None,
         battery_due: None,
+        stream_addr,
+        hello_due: None,
+        stream_at: None,
+        stream_last: None,
     };
     BackgroundThread::spawn("telemetry", move |running| telemetry.run(&socket, running))
 }
@@ -104,6 +114,17 @@ struct TelemetryLoop {
     // When the next motor_states_low_rate message is due (None: send the next one)
     low_rate_due: Option<Instant>,
     battery_due: Option<Instant>,
+    /// The sensor stream is taken from here only, and the hellos go there
+    stream_addr: SocketAddr,
+    hello_due: Option<Instant>,
+    /// When the last stream datagram was published; None while the text replies are
+    stream_at: Option<Instant>,
+    /// Session and tx_seq of that datagram
+    stream_last: Option<(u64, u32)>,
+}
+
+fn is_fresh(stream_at: Option<Instant>, now: Instant) -> bool {
+    stream_at.is_some_and(|at| now.duration_since(at) < STREAM_FRESH)
 }
 
 /// The status to act on at `now`: `status` while its last datagram is younger than
@@ -169,6 +190,10 @@ impl TelemetryLoop {
                 );
             }
             self.command.tick(self.status.state());
+            if is_due(&mut self.hello_due, HELLO_PERIOD, Instant::now()) {
+                // Nothing answers when the controller has no stream: the text replies go on
+                let _ = socket.send_to(&stream::hello(), self.stream_addr);
+            }
 
             let (n, from) = match socket.recv_from(&mut buf) {
                 Ok(r) => r,
@@ -179,12 +204,20 @@ impl TelemetryLoop {
                         self.logger.throttle(LOG_THROTTLE),
                         "[Telemetry] recv failed: {e}"
                     );
-                    // A connected UDP socket reports "connection refused" at once while
-                    // nothing listens on the controller's port: do not spin on it
+                    // Do not spin on an error that comes back at once
                     thread::sleep(RECV_TIMEOUT);
                     continue;
                 }
             };
+
+            if from == self.stream_addr {
+                self.on_stream(&buf[..n], from);
+                continue;
+            }
+            // The socket is not connected: anything else on the network could send to it
+            if from != self.command.target() {
+                continue;
+            }
 
             // Counted whether or not it parses: an arriving datagram is the proof that the UDP
             // link is alive, and the monitor's table shows it with its source address. A
@@ -199,11 +232,64 @@ impl TelemetryLoop {
                     self.status.merge(newer);
                     self.status_at = Some(Instant::now());
                 }
-                Telemetry::Sections(sections) => self.publish_sections(&sections),
+                Telemetry::Sections(_) if is_fresh(self.stream_at, Instant::now()) => {}
+                Telemetry::Sections(sections) => {
+                    if self.stream_at.take().is_some() {
+                        log_warn!(
+                            &self.logger,
+                            "[Telemetry] The sensor stream stopped: publishing the text replies"
+                        );
+                    }
+                    self.publish_sections(&sections);
+                }
                 Telemetry::Refused(reasons) => self.command.refused(reasons),
                 Telemetry::Other => {}
             }
         }
+    }
+
+    fn on_stream(&mut self, bytes: &[u8], from: SocketAddr) {
+        let decoded = stream::decode(bytes);
+        self.health.record_telemetry(from, decoded.is_err());
+        let (major, minor) = stream::version(bytes).unwrap_or_default();
+        let data = match decoded {
+            Ok(Some(data)) => data,
+            Ok(None) => return,
+            Err(reason) => {
+                log_warn!(
+                    self.logger.throttle(LOG_THROTTLE),
+                    "[Telemetry] Sensor stream datagram dropped ({reason}): the controller \
+                     speaks v{major}.{minor}, this node v{}.{}; the text replies are used",
+                    stream::VERSION_MAJOR,
+                    stream::VERSION_MINOR
+                );
+                return;
+            }
+        };
+        let Some(lost) = stream::arrival(self.stream_last, data.session, data.tx_seq) else {
+            return;
+        };
+        if lost > 0 {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] {lost} sensor stream datagrams lost"
+            );
+        }
+        let now = Instant::now();
+        if self.stream_at.is_none() {
+            log_info!(
+                &self.logger,
+                "[Telemetry] Sensor stream v{major}.{minor} from {from}: publishing it instead \
+                 of the text replies"
+            );
+        }
+        self.stream_last = Some((data.session, data.tx_seq));
+        self.stream_at = Some(now);
+        if data.status.behavior.is_some() {
+            self.status_at = Some(now);
+        }
+        self.status.merge(data.status);
+        self.publish_sections(&data.sections);
     }
 
     fn publish_battery(&self, reading: &protocol::Battery) {

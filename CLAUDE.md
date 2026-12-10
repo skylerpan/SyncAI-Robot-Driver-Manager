@@ -82,10 +82,11 @@ arm in `mod.rs`.
 | `health.rs` | **Pure** sensor bookkeeping (`SensorHealth`: rates, statuses, the stdout table); unit tested |
 | `monitor.rs` | Lidar / camera subscriptions (counted only) and the `monitor` thread that prints the table |
 | `concurrency.rs` / `udp.rs` | `BackgroundThread` (stop flag, joined on drop), the poison-tolerant `lock`; a connected socket and the receive timeout |
-| `g23/mod.rs` | `G23Driver` (`CommandLink` + `VelocityScale`) and `open()`: one UDP socket (a handle each for receiving and sending) + the telemetry thread |
+| `g23/mod.rs` | `G23Driver` (`CommandLink` + `VelocityScale`) and `open()`: one UDP socket (a handle each for receiving and sending, not connected: text replies come from the command port, the sensor stream from the stream port) + the telemetry thread |
 | `g23/protocol.rs` | **Pure**: command lines, the controller's `key=value` replies parsed (status, values, refusals), the `mode` motion numbers, how each stop reason is cleared; unit tested against samples captured from the real controller |
 | `g23/command.rs` | `CommandLink` (the only sender: a lock around the commander; keeps the policy; every send counted in `SensorHealth`) and `Commander` (**pure**: the rule that turns intents and the controller's status into the next line to send; its doc holds the rule table, each rule has a test). One unlock sends one `reset`: never make it repeat |
-| `g23/telemetry.rs` | The receive thread: parses replies, publishes `imu` / `motor_states` (+ `_low_rate`) / `battery_state` / `mode`, and ticks the commander every 50 ms |
+| `g23/stream.rs` | **Pure**: the controller's binary sensor stream (protocol v1.0, the format is in its doc) decoded into `protocol.rs`'s `Sections` / `Status`, and the hello. Its tests' byte vectors are the contract with the controller: a layout change raises the version on both sides |
+| `g23/telemetry.rs` | The receive thread: says hello to the stream port once a second, publishes the stream (200 Hz) or, without it, the text replies (20 Hz); parses replies, publishes `imu` / `motor_states` (+ `_low_rate`) / `battery_state` / `mode`, and ticks the commander every 50 ms |
 | `g23/parameters.rs` | `G23Parameters` (UDP endpoints, read-only), `VelocityScale` (`MandatoryParameter`, >= 0) |
 | `m20/mod.rs` | `open()`: the link (the driver) + the battery forwarder |
 | `m20/protocol.rs` | **Pure** Lynx M20 functions (16-byte header + JSON, key → `MotionParam`, policy mode → `GaitParam`, cmd_vel → axis ratio); unit tested |

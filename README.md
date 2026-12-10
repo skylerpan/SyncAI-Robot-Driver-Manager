@@ -195,10 +195,10 @@ C++ README is authoritative.
 
 | Direction | Interface |
 | --- | --- |
-| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` follows the controller's replies, which are 20 Hz themselves on a G23), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version), M20 only: `charge_status` (`std_msgs/UInt8`, reliable + transient local depth 1; see "Driving a Lynx M20") and `driver_status` (`syncai_common/DriverStatus`, the same QoS; "What the M20 says of its own health") |
+| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` follows the controller: 200 Hz from its sensor stream, 20 Hz from its text replies without it), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version), M20 only: `charge_status` (`std_msgs/UInt8`, reliable + transient local depth 1; see "Driving a Lynx M20") and `driver_status` (`syncai_common/DriverStatus`, the same QoS; "What the M20 says of its own health") |
 | Subscribes | `cmd_vel` (`geometry_msgs/Twist`) → `vel vx vy wz`; dropped (nothing sent) while the safety lock is engaged, and on a G23 held back during a motion-key sequence, a stop and an unlock. For the sensor monitor only (**Rust-only addition**, counted, never used): `monitor_lidar_topic` (default `livox/lidar`, `livox_ros_driver2/CustomMsg` or `sensor_msgs/PointCloud2` by `monitor_lidar_type`), `monitor_imu_topic` (default `livox/imu`, `sensor_msgs/Imu`), `image_raw/compressed` (`sensor_msgs/CompressedImage`), all best-effort |
 | Services | `set_motion_key`, `set_policy_mode`, `set_speed_scale`, `set_safety_lock` (`std_srvs/SetBool`: `true` engages the safety lock without sending any command, `false` releases it **and, on a G23, always asks the controller to clear its own stop** (`reset` or `resume`, by the stop's reason; an M20 has none and is sent nothing); **replaces the C++ version's `reset_safety`** (`std_srvs/Trigger`), so callers of `reset_safety` must switch) |
-| Parameters | `robot_protocol` (`g23` / `m20` / `lite3`, read-only, declared first: only that robot's own parameters are declared). G23 only: `telemetry_recv_ip/port`, `command_target_ip/port` (read-only), `scale_fwd` / `scale_back` / `scale_left` / `scale_right` / `scale_turn_l` / `scale_turn_r` (>= 0, changeable at runtime with `ros2 param set` or `set_speed_scale`; never written back to the YAML). M20 only: `motion_host_ip/port`, `max_vx` / `max_vy` / `max_wz`, `cmd_timeout`, `battery_topic` (read-only; see "Driving a Lynx M20"). Lite3 only: `motion_host_ip/port`, `state_port`, `cmd_timeout` (read-only; see "Driving a Lite3"). All: `monitor_report_period` / `monitor_telemetry_timeout` / `monitor_lidar_timeout` / `monitor_imu_timeout` / `monitor_camera_timeout` / `monitor_command_idle` (seconds, read-only; see below), `monitor_lidar_topic` / `monitor_lidar_type` / `monitor_imu_topic` (read-only; see below) |
+| Parameters | `robot_protocol` (`g23` / `m20` / `lite3`, read-only, declared first: only that robot's own parameters are declared). G23 only: `telemetry_recv_ip/port`, `command_target_ip/port`, `stream_handshake_port` (read-only), `scale_fwd` / `scale_back` / `scale_left` / `scale_right` / `scale_turn_l` / `scale_turn_r` (>= 0, changeable at runtime with `ros2 param set` or `set_speed_scale`; never written back to the YAML). M20 only: `motion_host_ip/port`, `max_vx` / `max_vy` / `max_wz`, `cmd_timeout`, `battery_topic` (read-only; see "Driving a Lynx M20"). Lite3 only: `motion_host_ip/port`, `state_port`, `cmd_timeout` (read-only; see "Driving a Lite3"). All: `monitor_report_period` / `monitor_telemetry_timeout` / `monitor_lidar_timeout` / `monitor_imu_timeout` / `monitor_camera_timeout` / `monitor_command_idle` (seconds, read-only; see below), `monitor_lidar_topic` / `monitor_lidar_type` / `monitor_imu_topic` (read-only; see below) |
 
 ### Params files and robot models
 
@@ -341,19 +341,37 @@ before the robot goes idle by itself (manual 1.2.3), so it is one or two samples
 fault is also logged when it appears and when it clears (`[M20] fault 0x8211 (CPU Usage Overload
 Protection), component 0x0`).
 
-### The G23's controller (text replies only)
+### The G23's controller
 
-On a G23 the node talks to SyncAI-Device-MotorControl through its text operator port and nothing else:
-commands are lines, and everything the node knows about the controller comes from the
-`key=value` replies it sends back (`kind=status` on change and once a second, `kind=state` 20
-times a second). Navigation-facing behaviour is meant to be what it was with `g2_deploy_rs`; the
+On a G23 the node talks to SyncAI-Device-MotorControl through its text operator port:
+commands are lines, and the controller sends `key=value` replies back (`kind=status` on change
+and once a second, `kind=state` 20 times a second). The same values also come, 200 times a
+second, on the controller's binary sensor stream when it is switched on (below). Navigation-facing behaviour is meant to be what it was with `g2_deploy_rs`; the
 differences the node cannot hide are listed here. The controller needs no extra setting.
 
-**One socket.** It is bound to `telemetry_recv_ip:telemetry_recv_port` and connected to
-`command_target_ip:command_target_port`, so the kernel delivers nothing from any other address.
+**One socket.** It is bound to `telemetry_recv_ip:telemetry_recv_port` and not connected: text
+replies are taken only from `command_target_ip:command_target_port`, the sensor stream only from
+`command_target_ip:stream_handshake_port`, and a datagram from any other address is dropped.
 The controller answers whoever sent it a datagram last: with nothing else to say for a second
 the node sends one empty line (a single newline), which the controller counts as "someone spoke"
 but not as an input.
+
+**The sensor stream (protocol v1.0).** A one-way binary UDP stream, 200 Hz, with the IMU, the
+joints, their temperatures and faults, the battery and the controller's state in one datagram
+(`g23/stream.rs` has the layout). The controller sends it only when it was started with
+`ROBOTDOG_SENSOR_STREAM_TARGET=<telemetry_recv_ip>:<telemetry_recv_port>`, and only while this
+node's hello (once a second, to `stream_handshake_port`, default 40040) keeps arriving: it stops
+10 s after the last one. While the stream comes, `imu`, `motor_states` and `mode` are published
+from it at 200 Hz (`motor_states_low_rate` stays 20 Hz) and the text replies' values are not
+published; their status and refusals are still read. 100 ms without a stream datagram and the
+text replies are published again, at 20 Hz, with one log line each way. Nothing has to be set on
+this node for either case.
+
+Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
+than this node's is dropped with a warning that names both versions, and the text replies are
+used; another minor is read. Whoever changes the layout raises the version on both sides, and
+the byte vectors in `g23/tests/stream.rs` with it. A datagram is used only if it is newer than
+the last one (`tx_seq`); another session id is the controller restarted and is followed at once.
 
 **Not together with the controller's web operator.** The two take the replies from each other
 (the web operator sends the same empty line once a second even with no page open). Measured with

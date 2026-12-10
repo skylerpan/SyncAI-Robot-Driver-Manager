@@ -76,3 +76,18 @@ fn text_values_are_published_only_while_the_stream_is_not_fresh() {
     assert!(is_fresh(Some(t0), t0 + ms(99)));
     assert!(!is_fresh(Some(t0), t0 + ms(100)));
 }
+
+#[test]
+fn a_forgotten_state_reads_as_motion_8_and_keeps_the_device_health() {
+    let mut status = Status {
+        behavior: Some("rl_fcn".into()),
+        moving_to: Some(None),
+        stop: Some("-".into()),
+        imu_ok: Some(true),
+        bms_ok: Some(false),
+    };
+    assert!(status.state().is_some());
+    forget_state(&mut status);
+    assert_eq!(protocol::motion_state(status.state().as_ref()), 8);
+    assert_eq!((status.imu_ok, status.bms_ok), (Some(true), Some(false)));
+}

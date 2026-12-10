@@ -373,8 +373,10 @@ used; another minor is read. Whoever changes the layout raises the version on bo
 the byte vectors in `g23/tests/stream.rs` with it. A datagram is used only from the session the controller confirmed in its reply to this node's
 last hello (the reply echoes the hello's nonce), and only if it is newer than the last one
 (`tx_seq`): a restarted controller is followed after the next handshake, within a second.
-`mode` is published only from a datagram that carries the controller's state, and
-`battery_state` (10 Hz) only from one that carries a battery reading.
+A datagram without the controller's state (the controller leaves it out when it stopped for a
+reason this protocol version has no code for) is not filled in from an older one: `mode`
+reports motion 8, motion keys are not sent, and a warning says so. `battery_state` (10 Hz) is
+published only from a datagram that carries a battery reading.
 
 **Not together with the controller's web operator.** The two take the replies from each other
 (the web operator sends the same empty line once a second even with no page open). Measured with

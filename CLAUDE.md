@@ -53,14 +53,15 @@ docker exec syncai-ros2-rust bash -lc 'cd /workspace/src/syncai_driver_manager &
 
 ## Real-robot safety (important)
 
-- This machine is connected to the real robot: the controller is at `192.168.1.120:50051`, and
-  telemetry is sent to `192.168.1.103:50010`. Other containers such as `robot01` are running ROS
+- This machine is connected to the real robot: the controller's text port is `192.168.1.120:40020`, and
+  this node binds `192.168.1.103:40041`. Other containers such as `robot01` are running ROS
   next to it (domain 1).
 - When testing, **never send commands to `192.168.1.120`** (cmd_vel / set_motion_key make the robot
   move). Use loopback: `-p telemetry_recv_ip:=127.0.0.1 -p command_target_ip:=127.0.0.1`, change
   the ports, and `export ROS_DOMAIN_ID=77` (not 1 or 2).
-- Only *listening* on 50010 to check whether the controller is sending telemetry is safe, but only
-  one program can bind it at a time.
+- There is nothing to listen to passively: the controller only answers whoever sent it a datagram
+  last, and an empty line (a single newline) is enough to become that sender without commanding
+  anything.
 
 ## Architecture (`src/driver_manager_node/`)
 
@@ -81,10 +82,10 @@ arm in `mod.rs`.
 | `health.rs` | **Pure** sensor bookkeeping (`SensorHealth`: rates, statuses, the stdout table); unit tested |
 | `monitor.rs` | Lidar / camera subscriptions (counted only) and the `monitor` thread that prints the table |
 | `concurrency.rs` / `udp.rs` | `BackgroundThread` (stop flag, joined on drop), the poison-tolerant `lock`; a connected socket and the receive timeout |
-| `g23/mod.rs` | `G23Driver` (`CommandLink` + `VelocityScale`) and `open()`: two UDP sockets + the telemetry thread |
-| `g23/protocol.rs` | **Pure functions** for the G23's ASCII packets <-> structs; no sockets / Node / ROS message types; unit tested |
-| `g23/command.rs` | `CommandLink`: one method per ASCII command, every send counted in `SensorHealth` |
-| `g23/telemetry.rs` | The receive thread: parses datagrams and publishes `imu` / `motor_states` (+ `_low_rate`) / `battery_state` / `mode` |
+| `g23/mod.rs` | `G23Driver` (`CommandLink` + `VelocityScale`) and `open()`: one UDP socket (a handle each for receiving and sending) + the telemetry thread |
+| `g23/protocol.rs` | **Pure**: command lines, the controller's `key=value` replies parsed (status, values, refusals), the `mode` motion numbers, how each stop reason is cleared; unit tested against samples captured from the real controller |
+| `g23/command.rs` | `CommandLink` (the only sender: a lock around the commander; keeps the policy; every send counted in `SensorHealth`) and `Commander` (**pure**: the rule that turns intents and the controller's status into the next line to send; its doc holds the rule table, each rule has a test). One unlock sends one `reset`: never make it repeat |
+| `g23/telemetry.rs` | The receive thread: parses replies, publishes `imu` / `motor_states` (+ `_low_rate`) / `battery_state` / `mode`, and ticks the commander every 50 ms |
 | `g23/parameters.rs` | `G23Parameters` (UDP endpoints, read-only), `VelocityScale` (`MandatoryParameter`, >= 0) |
 | `m20/mod.rs` | `open()`: the link (the driver) + the battery forwarder |
 | `m20/protocol.rs` | **Pure** Lynx M20 functions (16-byte header + JSON, key → `MotionParam`, policy mode → `GaitParam`, cmd_vel → axis ratio); unit tested |
@@ -104,7 +105,7 @@ monitor's period and timeouts); everything that is one robot's is in
 `g23` when missing). `g23.yaml`: `robot_protocol`, the UDP endpoints, the Livox monitor topics and
 `scale_*`; `m20.yaml`: `robot_protocol`, `motion_host_*`, `max_*`, `cmd_timeout`, `battery_topic`
 and its monitor topics. The launch **refuses a model with no file** (the code defaults would bind
-on `0.0.0.0:50012` with every scale 1.0 and look healthy). A new robot-specific key goes in the
+on `0.0.0.0:40041` with every scale 1.0 and look healthy). A new robot-specific key goes in the
 model files, not the shared one. The files say what constrains an edit (unmeasured, change together
 with X); the measurements behind a value are in the README.
 
@@ -123,7 +124,7 @@ how a docking started on the robot's own `/CHARGE` is followed, and the latched 
 (README, "What the M20 says of its own health"). There is no docking call here:
 robot01 never answered the UDP `2/24` (2026-11-30). Every other key and mode, and `set_speed_scale`, answer `success: false`.
 `set_safety_lock` works as on the G23, because the lock is this node's: it sends the M20 nothing
-(there is no M20 counterpart of `RESET_SAFETY`), and on an M20 it also holds `set_policy_mode`
+(there is no M20 counterpart of the G23's `reset` / `resume`), and on an M20 it also holds `set_policy_mode`
 back, a gait switch being a change in how the robot moves. Its motion host is `10.21.31.103:30000` on its
 internal LAN: **the same real-robot rule applies to it** — test against
 `motion_host_ip:=127.0.0.1`.
@@ -136,7 +137,7 @@ Its motion host is `192.168.1.120:43893` — the G23 controller's IP: test again
 `motion_host_ip:=127.0.0.1`.
 
 **`battery_state` is published on both robots**, through one builder
-(`battery::battery_state_msg`): on a G23 from the telemetry's `BMS_V2`, on an M20 from the vendor's
+(`battery::battery_state_msg`): on a G23 from the controller's `kind=state` replies, on an M20 from the vendor's
 `/BATTERY_DATA` (two packs combined, `m20/battery.rs`). Keep the two identical in topic, type and
 QoS, since `syncai_robot_state` and charge.xml's `WaitForCharging` read either.
 
@@ -151,7 +152,7 @@ has its own `std::thread` on a G23; on an M20, `M20Link` has two (send, receive)
 battery forwarder a Worker of its own. The lidar / camera subscriptions have a third Worker, and
 the status table its own `std::thread`; all of them write or read the shared `Arc<SensorHealth>`.
 Every `std::thread` is a `BackgroundThread`. New packet parsing logic goes in the robot's
-`protocol.rs`, with unit tests.
+`protocol.rs` and a new G23 sending rule in the `Commander` (`g23/command.rs`), both with unit tests.
 
 Unit tests live in a `tests/` directory beside the modules they test (`tests/`, `g23/tests/`,
 `m20/tests/`), one file per module, and each module ends with
@@ -192,5 +193,4 @@ tested against a recording `RobotDriver`, each robot's wire side with a loopback
 - `syncai_common` is another repo that vcstool pulls into the container workspace (it is not in this
   repo); change message definitions in SyncAI-Robot-Interface.
 - Known open questions (left as TODOs in the source; need the real robot): the sign of `angular.z`,
-  IMU_RPY units, joint order, and the safety trigger conditions (battery < 20%, JOINT_TEMP
-  overheating).
+  joint order and signs, and the safety trigger conditions (battery < 20%, joint overheating).

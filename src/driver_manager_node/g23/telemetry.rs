@@ -3,7 +3,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rclrs::*;
 use ros_env::builtin_interfaces::msg::Time as TimeMsg;
@@ -34,7 +34,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(2500);
 // that falls due on this period (20 Hz) for them. The controller's text replies are 20 Hz
 // themselves, so without the sensor stream the two topics carry the same messages.
 const MOTOR_STATES_LOW_RATE_PERIOD: Duration = Duration::from_millis(50);
-const BATTERY_PERIOD: Duration = Duration::from_secs(1);
+// The stream carries the battery in every datagram, the text replies in every `kind=state`
+const BATTERY_PERIOD: Duration = Duration::from_millis(100);
 // The controller stops the sensor stream 10 s after the last hello
 const HELLO_PERIOD: Duration = Duration::from_secs(1);
 // The stream is 200 Hz. While a datagram of it is younger than this the text replies' values
@@ -96,7 +97,13 @@ pub fn spawn(
         stream_addr,
         hello_due: None,
         stream_at: None,
-        stream_last: None,
+        // Starts from the clock, so that a reply still on its way to the node that ran before
+        // this one is not taken for an answer to this one's first hello
+        link: stream::Link::new(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64),
+        ),
     };
     BackgroundThread::spawn("telemetry", move |running| telemetry.run(&socket, running))
 }
@@ -119,8 +126,7 @@ struct TelemetryLoop {
     hello_due: Option<Instant>,
     /// When the last stream datagram was published; None while the text replies are
     stream_at: Option<Instant>,
-    /// Session and tx_seq of that datagram
-    stream_last: Option<(u64, u32)>,
+    link: stream::Link,
 }
 
 fn is_fresh(stream_at: Option<Instant>, now: Instant) -> bool {
@@ -192,7 +198,7 @@ impl TelemetryLoop {
             self.command.tick(self.status.state());
             if is_due(&mut self.hello_due, HELLO_PERIOD, Instant::now()) {
                 // Nothing answers when the controller has no stream: the text replies go on
-                let _ = socket.send_to(&stream::hello(), self.stream_addr);
+                let _ = socket.send_to(&self.link.hello(), self.stream_addr);
             }
 
             let (n, from) = match socket.recv_from(&mut buf) {
@@ -241,6 +247,7 @@ impl TelemetryLoop {
                         );
                     }
                     self.publish_sections(&sections);
+                    self.publish_mode();
                 }
                 Telemetry::Refused(reasons) => self.command.refused(reasons),
                 Telemetry::Other => {}
@@ -253,8 +260,10 @@ impl TelemetryLoop {
         self.health.record_telemetry(from, decoded.is_err());
         let (major, minor) = stream::version(bytes).unwrap_or_default();
         let data = match decoded {
-            Ok(Some(data)) => data,
-            Ok(None) => return,
+            Ok(stream::Datagram::Data(data)) => data,
+            Ok(stream::Datagram::HelloReply { nonce, session }) => {
+                return self.link.confirm(nonce, session);
+            }
             Err(reason) => {
                 log_warn!(
                     self.logger.throttle(LOG_THROTTLE),
@@ -266,7 +275,7 @@ impl TelemetryLoop {
                 return;
             }
         };
-        let Some(lost) = stream::arrival(self.stream_last, data.session, data.tx_seq) else {
+        let Some(lost) = self.link.accept(data.session, data.tx_seq) else {
             return;
         };
         if lost > 0 {
@@ -283,13 +292,23 @@ impl TelemetryLoop {
                  of the text replies"
             );
         }
-        self.stream_last = Some((data.session, data.tx_seq));
         self.stream_at = Some(now);
-        if data.status.behavior.is_some() {
-            self.status_at = Some(now);
+        if data.joint_count != 0 && usize::from(data.joint_count) != NUM_DOF {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] The controller reports {} joints, this node names {NUM_DOF}: \
+                 motor_states not published",
+                data.joint_count
+            );
         }
+        let has_state = data.status.behavior.is_some();
         self.status.merge(data.status);
         self.publish_sections(&data.sections);
+        // `mode` only from a datagram that carries the state, never repeated from an older one
+        if has_state {
+            self.status_at = Some(now);
+            self.publish_mode();
+        }
     }
 
     fn publish_battery(&self, reading: &protocol::Battery) {
@@ -355,6 +374,17 @@ impl TelemetryLoop {
             self.publish(&self.publishers.motor_states, msg, "motor_states");
         }
 
+        // Only what the controller has actually read from the BMS, as the old one did, and only a
+        // reading that has a value in it
+        if self.status.bms_ok == Some(true)
+            && s.battery != protocol::Battery::default()
+            && is_due(&mut self.battery_due, BATTERY_PERIOD, now)
+        {
+            self.publish_battery(&s.battery);
+        }
+    }
+
+    fn publish_mode(&self) {
         // The controller has no MODE_STATE: [policy state, motion state] is put together from
         // the last policy this node was told and the controller's status
         let msg = Int32MultiArray {
@@ -365,11 +395,6 @@ impl TelemetryLoop {
             ..Default::default()
         };
         self.publish(&self.publishers.mode, msg, "mode");
-
-        // Only what the controller has actually read from the BMS, as the old one did
-        if self.status.bms_ok == Some(true) && is_due(&mut self.battery_due, BATTERY_PERIOD, now) {
-            self.publish_battery(&s.battery);
-        }
     }
 
     fn publish<T: rosidl_runtime_rs::Message>(

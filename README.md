@@ -370,8 +370,11 @@ this node for either case.
 Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
 than this node's is dropped with a warning that names both versions, and the text replies are
 used; another minor is read. Whoever changes the layout raises the version on both sides, and
-the byte vectors in `g23/tests/stream.rs` with it. A datagram is used only if it is newer than
-the last one (`tx_seq`); another session id is the controller restarted and is followed at once.
+the byte vectors in `g23/tests/stream.rs` with it. A datagram is used only from the session the controller confirmed in its reply to this node's
+last hello (the reply echoes the hello's nonce), and only if it is newer than the last one
+(`tx_seq`): a restarted controller is followed after the next handshake, within a second.
+`mode` is published only from a datagram that carries the controller's state, and
+`battery_state` (10 Hz) only from one that carries a battery reading.
 
 **Not together with the controller's web operator.** The two take the replies from each other
 (the web operator sends the same empty line once a second even with no page open). Measured with
@@ -414,7 +417,7 @@ table is on `Commander`.
 | lateral speed | clamped to 0.4 m/s by the controller | clamped to 0.4 m/s here (the controller would allow 0.6) |
 | yaw rate in policy 1 (HIMLoco) | up to 2.5 rad/s | up to 1.0 rad/s (the controller's limit) |
 | `MotorState.error` | always 0 | the controller's fault cause for that joint: 1 over temperature, 2 over current, 3 over voltage, 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other |
-| `battery_state` | every BMS packet; mean of two thermistors; 8 cells | once a second while the controller says the BMS is usable; the hottest point; no cell list |
+| `battery_state` | every BMS packet; mean of two thermistors; 8 cells | 10 times a second while the controller says the BMS is usable and the reading has a value; the hottest point; no cell list |
 | `imu` / `motor_states` precision | raw floats | what the text line prints: rpy, omega, q, dq to 4 decimals, acc to 3, tau to 2 |
 | `set_motion_key` 0 / 1 / 2 while the controller is stopped or its status is unknown | sent | answers `success: true` as before, but nothing is sent; a WARN says why |
 | `telemetry_recv_port` / `command_target_port` | 50010 / 50051 | 40041 / 40020 |

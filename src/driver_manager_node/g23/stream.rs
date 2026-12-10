@@ -13,8 +13,10 @@
 //! A data datagram goes on with session `u64` (one boot of the controller), seq `u64`, tx_seq
 //! `u32` (counts datagrams sent), stamp_us `u64`, length `u16` (the bytes that follow, exactly),
 //! then TLVs: type `u16`, length `u16`, rev `u16`, reserved `u16`, value. An unknown type or rev
-//! is skipped. A TLV that is absent leaves its fields `None`: nothing is kept from the datagram
-//! before. A column is a `u64` mask followed by the values; a value whose mask bit is clear is
+//! is skipped. A TLV whose value cannot be trusted (a number that is not finite, a code this node
+//! does not know, a count that does not fit) is skipped alone and named in [`Data::skipped`];
+//! the others are used. A TLV that is absent or skipped leaves its fields `None`: nothing is
+//! kept from the datagram before. A column is a `u64` mask followed by the values; a value whose mask bit is clear is
 //! not known and reads 0, as `?` does in a text reply.
 //!
 //! | type | value |
@@ -68,6 +70,10 @@ pub struct Data {
     pub tx_seq: u32,
     /// How many joints the controller reports; 0 when the datagram has no joints
     pub joint_count: u8,
+    /// Bit i: the controller has had no feedback from joint i yet, its values read 0
+    pub unseen_joints: u16,
+    /// Why a TLV of this datagram was not used (the last one, when several)
+    pub skipped: Option<&'static str>,
     pub sections: Sections,
     pub status: Status,
 }
@@ -200,13 +206,17 @@ pub fn decode(bytes: &[u8]) -> Decoded<Datagram> {
             return Err("a TLV type twice");
         }
         seen |= 1 << kind;
-        match kind {
-            1 => imu(&mut body, &mut data)?,
-            2 => data.joint_count = joints(&mut body, &mut data.sections)?,
-            3 => temperatures(&mut body, &mut data.sections)?,
-            4 => faults(&mut body, &mut data.sections)?,
-            5 => battery(&mut body, &mut data)?,
-            _ => state(&mut body, &mut data.status)?,
+        // Each of these fills `data` only after it has read its whole value
+        let read = match kind {
+            1 => imu(&mut body, &mut data),
+            2 => joints(&mut body, &mut data),
+            3 => temperatures(&mut body, &mut data.sections),
+            4 => faults(&mut body, &mut data.sections),
+            5 => battery(&mut body, &mut data),
+            _ => state(&mut body, &mut data.status),
+        };
+        if let Err(reason) = read {
+            data.skipped = Some(reason);
         }
     }
     Ok(Datagram::Data(data))
@@ -214,29 +224,29 @@ pub fn decode(bytes: &[u8]) -> Decoded<Datagram> {
 
 fn imu(body: &mut Reader, data: &mut Data) -> Decoded<()> {
     let [health, ..] = body.array::<4>()?;
+    let ok = code(health, 4)? == HEALTH_OK;
     let v = body.column::<9>(9)?;
     data.sections.rpy = Some([v[0], v[1], v[2]]);
     data.sections.omega = Some([v[3], v[4], v[5]]);
     data.sections.acc = Some([v[6], v[7], v[8]]);
-    data.status.imu_ok = Some(code(health, 4)? == HEALTH_OK);
+    data.status.imu_ok = Some(ok);
     Ok(())
 }
 
-fn joints(body: &mut Reader, sections: &mut Sections) -> Decoded<u8> {
+fn joints(body: &mut Reader, data: &mut Data) -> Decoded<()> {
     let [health, count, ..] = body.array::<4>()?;
     code(health, 4)?;
-    let columns = (
-        body.column(count)?,
-        body.column(count)?,
-        body.column(count)?,
-    );
+    let (seen, position) = body.masked(count)?;
+    let (velocity, torque) = (body.column(count)?, body.column(count)?);
+    data.joint_count = count;
     // Another robot's joint count cannot be laid on this one's joint names
     if usize::from(count) == NUM_DOF {
-        sections.joint_pos = Some(columns.0);
-        sections.joint_vel = Some(columns.1);
-        sections.joint_tau = Some(columns.2);
+        data.sections.joint_pos = Some(position);
+        data.sections.joint_vel = Some(velocity);
+        data.sections.joint_tau = Some(torque);
+        data.unseen_joints = !(seen as u16) & 0x0fff;
     }
-    Ok(count)
+    Ok(())
 }
 
 fn temperatures(body: &mut Reader, sections: &mut Sections) -> Decoded<()> {

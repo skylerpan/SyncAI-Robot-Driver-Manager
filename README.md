@@ -367,6 +367,12 @@ published; their status and refusals are still read. 100 ms without a stream dat
 text replies are published again, at 20 Hz, with one log line each way. Nothing has to be set on
 this node for either case.
 
+A part of a datagram that cannot be trusted (a number that is not finite, a code this node does
+not know, a count that does not fit) is skipped alone, with a warning: its topic is not
+published from that datagram and the other parts are. A datagram whose structure is wrong (its
+length, a part twice) is dropped whole. Either counts as an error in the monitor's table, and so
+does a datagram that others were lost before.
+
 Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
 than this node's is dropped with a warning that names both versions, and the text replies are
 used; another minor is read. Whoever changes the layout raises the version on both sides, and

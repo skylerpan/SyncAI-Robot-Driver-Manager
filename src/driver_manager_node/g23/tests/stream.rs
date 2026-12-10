@@ -246,43 +246,71 @@ fn what_this_node_does_not_know_is_skipped() {
 }
 
 #[test]
-fn a_datagram_that_cannot_be_trusted_is_rejected_whole() {
-    let rejected = |tlvs: &[&[u8]]| decode(&datagram(tlvs)).is_err();
+fn a_part_that_cannot_be_trusted_is_skipped_alone() {
+    // The untrustworthy TLV between two good ones: they are used, it is not
+    let around = |tlv: &[u8]| data(&[&FAULTS.concat(), tlv, &BATTERY.concat()]);
+    let skipped = |tlv: &[u8]| {
+        let data = around(tlv);
+        assert!(data.sections.joint_err.is_some() && data.status.bms_ok.is_some());
+        assert!(data.skipped.is_some());
+        data
+    };
 
     let mut not_finite = IMU.concat();
     not_finite[20..24].copy_from_slice(&NAN);
-    assert!(rejected(&[&not_finite]));
+    assert_eq!(skipped(&not_finite).sections.rpy, None);
     // Even where the mask says the value is not known
     not_finite[20..24].copy_from_slice(&ONE);
     not_finite[24..28].copy_from_slice(&NAN);
-    assert!(rejected(&[&not_finite]));
+    assert_eq!(skipped(&not_finite).sections.rpy, None);
 
     let mut mask_past_the_count = IMU.concat();
     mask_past_the_count[13] = 0x02;
-    assert!(rejected(&[&mask_past_the_count]));
+    assert_eq!(skipped(&mask_past_the_count).sections.rpy, None);
 
     let mut unknown_health = IMU.concat();
     unknown_health[8] = 5;
-    assert!(rejected(&[&unknown_health]));
+    let imu = skipped(&unknown_health);
+    assert_eq!((imu.sections.rpy, imu.status.imu_ok), (None, None));
+
     let mut unknown_stop = STATE.concat();
     unknown_stop[8] = 10;
-    assert!(rejected(&[&unknown_stop]));
+    assert_eq!(skipped(&unknown_stop).status.behavior, None);
+
+    let thirteen = skipped(&columns(2, [1, 13, 0, 0], 13, &[ONE, ONE, ONE]));
+    assert_eq!(
+        (thirteen.sections.joint_pos, thirteen.joint_count),
+        (None, 0)
+    );
 
     let mut fault_on_joint_12 = FAULTS.concat();
     fault_on_joint_12[12] = 12;
-    assert!(rejected(&[&fault_on_joint_12]));
+    let fault = data(&[&fault_on_joint_12, &IMU.concat()]);
+    assert_eq!(fault.sections.joint_err, None);
+    assert!(fault.skipped.is_some() && fault.sections.rpy.is_some());
 
-    assert!(rejected(&[&columns(
-        2,
-        [1, 13, 0, 0],
-        13,
-        &[ONE, ONE, ONE]
-    )]));
-    assert!(rejected(&[&IMU.concat(), &IMU.concat()]));
+    assert_eq!(around(&IMU.concat()).skipped, None);
+}
 
+#[test]
+fn a_datagram_whose_structure_is_wrong_is_rejected_whole() {
+    assert!(decode(&datagram(&[&IMU.concat(), &IMU.concat()])).is_err());
     let mut wrong_length = datagram(IMU);
     wrong_length.push(0);
     assert!(decode(&wrong_length).is_err());
+}
+
+#[test]
+fn joints_the_controller_has_no_feedback_from_are_named() {
+    let mut joints = columns(2, [1, 12, 0, 0], 12, &[ONE, HALF, MINUS_ONE]);
+    assert_eq!(data(&[&joints]).unseen_joints, 0);
+    joints[12] = 0xfa; // position mask: joints 0 and 2 not known
+    let partly = data(&[&joints]);
+    assert_eq!(partly.unseen_joints, 0b101);
+    assert_eq!(
+        partly.sections.joint_pos.map(|q| (q[0], q[1])),
+        Some((0.0, 1.0))
+    );
 }
 
 #[test]

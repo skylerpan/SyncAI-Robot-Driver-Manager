@@ -262,14 +262,15 @@ impl TelemetryLoop {
 
     fn on_stream(&mut self, bytes: &[u8], from: SocketAddr) {
         let decoded = stream::decode(bytes);
-        self.health.record_telemetry(from, decoded.is_err());
         let (major, minor) = stream::version(bytes).unwrap_or_default();
         let data = match decoded {
             Ok(stream::Datagram::Data(data)) => data,
             Ok(stream::Datagram::HelloReply { nonce, session }) => {
+                self.health.record_telemetry(from, false);
                 return self.link.confirm(nonce, session);
             }
             Err(reason) => {
+                self.health.record_telemetry(from, true);
                 log_warn!(
                     self.logger.throttle(LOG_THROTTLE),
                     "[Telemetry] Sensor stream datagram dropped ({reason}): the controller \
@@ -280,9 +281,34 @@ impl TelemetryLoop {
                 return;
             }
         };
-        let Some(lost) = self.link.accept(data.session, data.tx_seq) else {
+        let lost = self.link.accept(data.session, data.tx_seq);
+        // In the monitor's table an error is a datagram with a part that could not be used, or
+        // one that datagrams were lost before
+        self.health.record_telemetry(
+            from,
+            data.skipped.is_some() || lost.is_some_and(|lost| lost > 0),
+        );
+        let Some(lost) = lost else {
             return;
         };
+        if let Some(reason) = data.skipped {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] Part of a sensor stream datagram skipped ({reason}): its topic is \
+                 not published from this datagram"
+            );
+        }
+        if data.unseen_joints != 0 {
+            let unseen: Vec<&str> = (0..NUM_DOF)
+                .filter(|joint| data.unseen_joints & (1 << joint) != 0)
+                .map(|joint| JOINT_NAMES[joint])
+                .collect();
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] No feedback yet from {}: reported as 0",
+                unseen.join(", ")
+            );
+        }
         if lost > 0 {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),

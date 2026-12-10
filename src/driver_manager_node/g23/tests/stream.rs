@@ -91,7 +91,10 @@ fn datagram(tlvs: &[&[u8]]) -> Vec<u8> {
 }
 
 fn data(tlvs: &[&[u8]]) -> Data {
-    decode(&datagram(tlvs)).unwrap().unwrap()
+    match decode(&datagram(tlvs)) {
+        Ok(Datagram::Data(data)) => data,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Joints or temperatures for `count` joints: every column all valid, one value each.
@@ -158,6 +161,7 @@ fn twelve_joints_fill_the_sections_and_another_count_none() {
         &N50,
     ]);
     assert_eq!(two.sections, Sections::default());
+    assert_eq!(two.joint_count, 2);
 }
 
 #[test]
@@ -199,10 +203,20 @@ fn state_vectors() {
 
 #[test]
 fn hello_vectors() {
-    let hello = hello();
+    let hello = hello(0x0123_4567_89ab_cdef);
     assert_eq!(hello[..8], [0x52, 0x44, 0x53, 0x53, 0x01, 0x00, 0x02, 0x00]);
-    assert_eq!(hello[8..], [0; 56]);
-    assert_eq!(decode(&HELLO_REPLY), Ok(None));
+    assert_eq!(
+        hello[8..16],
+        [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
+    );
+    assert_eq!(hello[16..], [0; 48]);
+    assert_eq!(
+        decode(&HELLO_REPLY),
+        Ok(Datagram::HelloReply {
+            nonce: 0x0123_4567_89ab_cdef,
+            session: 0x1122_3344_5566_7788
+        })
+    );
     assert_eq!(version(&HELLO_REPLY), Some((1, 0)));
 }
 
@@ -294,15 +308,41 @@ fn no_prefix_of_a_datagram_panics_or_decodes() {
 }
 
 #[test]
-fn arrival_takes_each_datagram_once_and_in_order() {
-    assert_eq!(arrival(None, 1, 7), Some(0));
-    assert_eq!(arrival(Some((1, 7)), 1, 8), Some(0));
-    assert_eq!(arrival(Some((1, 7)), 1, 11), Some(3));
-    assert_eq!(arrival(Some((1, 7)), 1, 7), None);
-    assert_eq!(arrival(Some((1, 7)), 1, 6), None);
+fn data_is_used_only_from_the_session_the_last_hello_confirmed() {
+    let mut link = Link::new(100);
+    assert_eq!(link.accept(1, 7), None);
+
+    let hello = link.hello();
+    assert_eq!(hello[8..16], 101u64.to_le_bytes());
+    link.confirm(100, 1); // a reply to an older hello
+    assert_eq!(link.accept(1, 7), None);
+    link.confirm(101, 1);
+    assert_eq!(link.accept(1, 7), Some(0));
+
+    // The controller restarted: followed only after the next handshake, its count from the start
+    assert_eq!(link.accept(2, 0), None);
+    assert_eq!(link.accept(1, 8), Some(0));
+    link.hello();
+    link.confirm(102, 2);
+    assert_eq!(link.accept(1, 9), None);
+    assert_eq!(link.accept(2, 0), Some(0));
+    // The same session confirmed again keeps its place
+    link.hello();
+    link.confirm(103, 2);
+    assert_eq!(link.accept(2, 0), None);
+}
+
+#[test]
+fn each_datagram_is_used_once_and_in_order() {
+    let mut link = Link::new(0);
+    link.hello();
+    link.confirm(1, 1);
+    assert_eq!(link.accept(1, u32::MAX - 4), Some(0));
+    assert_eq!(link.accept(1, u32::MAX - 3), Some(0));
+    assert_eq!(link.accept(1, u32::MAX), Some(2));
+    assert_eq!(link.accept(1, u32::MAX), None);
+    assert_eq!(link.accept(1, u32::MAX - 1), None);
     // tx_seq wraps
-    assert_eq!(arrival(Some((1, u32::MAX)), 1, 0), Some(0));
-    assert_eq!(arrival(Some((1, 0)), 1, u32::MAX), None);
-    // The controller restarted: its count starts over
-    assert_eq!(arrival(Some((1, 900)), 2, 0), Some(0));
+    assert_eq!(link.accept(1, 0), Some(0));
+    assert_eq!(link.accept(1, u32::MAX), None);
 }

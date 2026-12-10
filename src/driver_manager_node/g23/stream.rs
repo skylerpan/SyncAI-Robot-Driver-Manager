@@ -30,7 +30,8 @@
 //! state of health, hottest point, lowest cell voltage.
 //!
 //! A hello is 64 bytes: the prefix, a nonce `u64`, zeros. The controller sends the stream only
-//! while hellos keep arriving on its stream port, and answers each from that port.
+//! while hellos keep arriving on its stream port, and answers each from that port: the prefix,
+//! the nonce, its session `u64`, then what this node does not read.
 
 use super::protocol::{NUM_DOF, Sections, Status};
 
@@ -65,16 +66,87 @@ type Decoded<T> = Result<T, &'static str>;
 pub struct Data {
     pub session: u64,
     pub tx_seq: u32,
+    /// How many joints the controller reports; 0 when the datagram has no joints
+    pub joint_count: u8,
     pub sections: Sections,
     pub status: Status,
 }
 
+// A datagram is consumed right after decoding and never stored
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq)]
+pub enum Datagram {
+    Data(Data),
+    /// The controller's answer to the hello that carried `nonce`
+    HelloReply {
+        nonce: u64,
+        session: u64,
+    },
+}
+
 /// The hello that asks the controller to keep the stream coming.
-pub fn hello() -> [u8; 64] {
+pub fn hello(nonce: u64) -> [u8; 64] {
     let mut out = [0u8; 64];
     out[..4].copy_from_slice(&MAGIC);
     out[4..7].copy_from_slice(&[VERSION_MAJOR, VERSION_MINOR, KIND_HELLO]);
+    out[8..16].copy_from_slice(&nonce.to_le_bytes());
     out
+}
+
+/// Which data datagrams to believe. Pure: no socket, no clock.
+///
+/// One is used only when it belongs to the session the controller confirmed in its reply to the
+/// last hello, and only when it is newer than the last one used. So a controller that restarted
+/// is taken up again after one handshake, and a duplicate or reordered datagram is never
+/// published as if it were new.
+#[derive(Debug)]
+pub struct Link {
+    /// The nonce of the last hello sent; a reply must echo it
+    nonce: u64,
+    session: Option<u64>,
+    /// tx_seq of the last datagram used in this session
+    last_tx: Option<u32>,
+}
+
+impl Link {
+    pub fn new(first_nonce: u64) -> Self {
+        Self {
+            nonce: first_nonce,
+            session: None,
+            last_tx: None,
+        }
+    }
+
+    /// The next hello to send.
+    pub fn hello(&mut self) -> [u8; 64] {
+        self.nonce = self.nonce.wrapping_add(1);
+        hello(self.nonce)
+    }
+
+    /// A reply to an older hello confirms nothing.
+    pub fn confirm(&mut self, nonce: u64, session: u64) {
+        if nonce == self.nonce && self.session != Some(session) {
+            self.session = Some(session);
+            self.last_tx = None;
+        }
+    }
+
+    /// How many datagrams were lost before this one; `None` when it is not to be used.
+    pub fn accept(&mut self, session: u64, tx_seq: u32) -> Option<u32> {
+        if self.session != Some(session) {
+            return None;
+        }
+        let lost = match self.last_tx {
+            // tx_seq wraps: the nearer half of the circle is ahead
+            Some(last) => match tx_seq.wrapping_sub(last) {
+                ahead @ 1..=0x7fff_ffff => ahead - 1,
+                _ => return None,
+            },
+            None => 0,
+        };
+        self.last_tx = Some(tx_seq);
+        Some(lost)
+    }
 }
 
 /// The protocol version a datagram of this stream says it is, whatever the version.
@@ -85,9 +157,8 @@ pub fn version(bytes: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
-/// `None` for a hello reply, which only says the controller is there. Never panics, whatever
-/// the bytes.
-pub fn decode(bytes: &[u8]) -> Decoded<Option<Data>> {
+/// Never panics, whatever the bytes.
+pub fn decode(bytes: &[u8]) -> Decoded<Datagram> {
     let mut reader = Reader(bytes);
     if reader.array()? != MAGIC {
         return Err("not a sensor stream datagram");
@@ -98,7 +169,12 @@ pub fn decode(bytes: &[u8]) -> Decoded<Option<Data>> {
     }
     match kind {
         KIND_DATA => {}
-        KIND_HELLO_REPLY => return Ok(None),
+        KIND_HELLO_REPLY => {
+            return Ok(Datagram::HelloReply {
+                nonce: reader.u64()?,
+                session: reader.u64()?,
+            });
+        }
         _ => return Err("not a data datagram or a hello reply"),
     }
     let mut data = Data {
@@ -126,27 +202,14 @@ pub fn decode(bytes: &[u8]) -> Decoded<Option<Data>> {
         seen |= 1 << kind;
         match kind {
             1 => imu(&mut body, &mut data)?,
-            2 => joints(&mut body, &mut data.sections)?,
+            2 => data.joint_count = joints(&mut body, &mut data.sections)?,
             3 => temperatures(&mut body, &mut data.sections)?,
             4 => faults(&mut body, &mut data.sections)?,
             5 => battery(&mut body, &mut data)?,
             _ => state(&mut body, &mut data.status)?,
         }
     }
-    Ok(Some(data))
-}
-
-/// How many datagrams were lost before this one; `None` when it is the last one used again or
-/// an older one. Another session is the controller restarted: its count starts over.
-pub fn arrival(last: Option<(u64, u32)>, session: u64, tx_seq: u32) -> Option<u32> {
-    match last {
-        Some((last_session, last_tx)) if last_session == session => {
-            // tx_seq wraps: the nearer half of the circle is ahead
-            let ahead = tx_seq.wrapping_sub(last_tx);
-            (1..=u32::MAX / 2).contains(&ahead).then(|| ahead - 1)
-        }
-        _ => Some(0),
-    }
+    Ok(Datagram::Data(data))
 }
 
 fn imu(body: &mut Reader, data: &mut Data) -> Decoded<()> {
@@ -159,7 +222,7 @@ fn imu(body: &mut Reader, data: &mut Data) -> Decoded<()> {
     Ok(())
 }
 
-fn joints(body: &mut Reader, sections: &mut Sections) -> Decoded<()> {
+fn joints(body: &mut Reader, sections: &mut Sections) -> Decoded<u8> {
     let [health, count, ..] = body.array::<4>()?;
     code(health, 4)?;
     let columns = (
@@ -173,7 +236,7 @@ fn joints(body: &mut Reader, sections: &mut Sections) -> Decoded<()> {
         sections.joint_vel = Some(columns.1);
         sections.joint_tau = Some(columns.2);
     }
-    Ok(())
+    Ok(count)
 }
 
 fn temperatures(body: &mut Reader, sections: &mut Sections) -> Decoded<()> {

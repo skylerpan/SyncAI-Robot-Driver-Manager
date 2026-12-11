@@ -440,7 +440,7 @@ table is on `Commander`.
 | `MotorState.error` | always 0 | the controller's fault cause for that joint: 1 over temperature, 2 over current, 3 over voltage, 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other |
 | `battery_state` | every BMS packet; mean of two thermistors; 8 cells | 10 times a second while the controller says the BMS is usable and the reading has a value; the hottest point; no cell list |
 | `imu` / `motor_states` precision | raw floats | what the text line prints: rpy, omega, q, dq to 4 decimals, acc to 3, tau to 2 |
-| `set_motion_key` 0 / 1 / 2 while the controller is stopped or its status is unknown | sent | answers `success: true` as before, but nothing is sent; a WARN says why |
+| `set_motion_key` 0 / 1 / 2 while the controller is stopped or its status is unknown | sent | answers `success: false` with the reason and nothing is sent; a WARN says the same |
 | `telemetry_recv_port` / `command_target_port` | 50010 / 50051 | 40041 / 40020 |
 | idle traffic | nothing sent unless commanded | one empty line a second |
 

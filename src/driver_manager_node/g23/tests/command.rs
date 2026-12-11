@@ -524,6 +524,17 @@ fn motion_keys_become_requests_and_estop() {
 }
 
 #[test]
+fn a_motion_key_withheld_from_a_stopped_controller_is_refused_but_estop_is_not() {
+    let (command, listener) = loopback_link("rest", "hardware");
+
+    let refusal = command.motion_key("0").unwrap_err();
+    assert!(refusal.contains("stopped (hardware)"), "{refusal}");
+    assert_nothing_received(&listener);
+    assert_eq!(command.motion_key(ESTOP_KEY), Ok(()));
+    assert_eq!(recv(&listener), ESTOP_LINE);
+}
+
+#[test]
 fn unknown_and_unsupported_motion_keys_send_nothing() {
     let (command, listener) = loopback_link("rest", "-");
 

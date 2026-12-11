@@ -411,6 +411,8 @@ table is on `Commander`.
 
 * Key 0: `stand`, then the current policy's `rl_fcn` / `rl_him` every 250 ms until the controller
   lets it in. Key 2 while walking: `stand`, then `rest`. Key 1 only from standing.
+* A key that cannot be sent now (the controller is stopped, its status is not known, key 1 when
+  not standing) is refused: `set_motion_key` answers `false` with the reason. Key 4 always goes.
 * A goal is given up after 8 s, when the controller stops, or when its status is lost, with a
   WARN that carries the controller's last refusal reason.
 * cmd_vel is not forwarded during a goal, an emergency stop, an unlock or a controller stop; a
@@ -445,6 +447,8 @@ table is on `Commander`.
 **Unlocking (`set_safety_lock false`), in detail.**
 
 * One unlock sends at most one `reset`. `resume` is repeated every 50 ms for up to 1 s.
+* After a release the robot is still lying down and waits for key 0: `mode` reports motion 8
+  (the console shows it as idle), not a fault.
 * If the stop reason changes during an unlock: a `reset` that uncovers an operator stop goes on
   with `resume`, but a `resume` that uncovers a hardware stop sends no `reset`; the WARN a second
   later says the controller is still stopped after `resume`, and the person unlocks again (that

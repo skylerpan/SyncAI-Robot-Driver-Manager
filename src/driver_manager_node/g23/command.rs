@@ -80,9 +80,9 @@ impl CommandLink {
         self.intend(Intent::Velocity(velocity));
     }
 
-    /// `Err` is the refusal's message: an unknown key or one this controller has no behavior
-    /// for, nothing sent. `Ok` means the request was taken, not that the robot moved: what the
-    /// commander could not send it logs.
+    /// `Err` is the refusal's message, nothing sent: an unknown key, one this controller has no
+    /// behavior for, or one it cannot take now (stopped, status not known, walk when not
+    /// standing). `Ok` means the request was taken, not that the robot moved.
     pub fn motion_key(&self, key: &str) -> Result<(), String> {
         let intent = match key {
             "0" => Intent::Stand,
@@ -93,8 +93,12 @@ impl CommandLink {
             "5" => return Err(UNSUPPORTED_MPC.into()),
             _ => return Err(format!("Unknown motion key '{key}'")),
         };
-        self.intend(intent);
-        Ok(())
+        let mut refusal = None;
+        self.act(|commander, policy, now| {
+            refusal = commander.refusal_for(intent);
+            commander.intend(intent, policy, now)
+        });
+        refusal.map_or(Ok(()), Err)
     }
 
     pub fn policy(&self) -> u8 {
@@ -311,6 +315,14 @@ impl Commander {
             || self.unlock_until.is_some()
             || self.estop_until.is_some()
             || self.is_stopped()
+    }
+
+    /// Why a motion key would not be sent now; None for the ones that always are.
+    fn refusal_for(&self, intent: Intent) -> Option<String> {
+        match intent {
+            Intent::Stand | Intent::Walk | Intent::LieDown => self.goal_for(intent).err(),
+            _ => None,
+        }
     }
 
     fn goal_for(&self, intent: Intent) -> Result<Goal, String> {

@@ -252,7 +252,7 @@ fn a_part_that_cannot_be_trusted_is_skipped_alone() {
     let skipped = |tlv: &[u8]| {
         let data = around(tlv);
         assert!(data.sections.joint_err.is_some() && data.status.bms_ok.is_some());
-        assert!(data.skipped.is_some());
+        assert!(data.sections.skipped.is_some());
         data
     };
 
@@ -287,9 +287,9 @@ fn a_part_that_cannot_be_trusted_is_skipped_alone() {
     fault_on_joint_12[12] = 12;
     let fault = data(&[&fault_on_joint_12, &IMU.concat()]);
     assert_eq!(fault.sections.joint_err, None);
-    assert!(fault.skipped.is_some() && fault.sections.rpy.is_some());
+    assert!(fault.sections.skipped.is_some() && fault.sections.rpy.is_some());
 
-    assert_eq!(around(&IMU.concat()).skipped, None);
+    assert_eq!(around(&IMU.concat()).sections.skipped, None);
 }
 
 #[test]
@@ -303,10 +303,10 @@ fn a_datagram_whose_structure_is_wrong_is_rejected_whole() {
 #[test]
 fn joints_the_controller_has_no_feedback_from_are_named() {
     let mut joints = columns(2, [1, 12, 0, 0], 12, &[ONE, HALF, MINUS_ONE]);
-    assert_eq!(data(&[&joints]).unseen_joints, 0);
+    assert_eq!(data(&[&joints]).sections.unseen_joints, 0);
     joints[12] = 0xfa; // position mask: joints 0 and 2 not known
     let partly = data(&[&joints]);
-    assert_eq!(partly.unseen_joints, 0b101);
+    assert_eq!(partly.sections.unseen_joints, 0b101);
     assert_eq!(
         partly.sections.joint_pos.map(|q| (q[0], q[1])),
         Some((0.0, 1.0))

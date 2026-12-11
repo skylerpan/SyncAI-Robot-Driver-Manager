@@ -196,13 +196,40 @@ fn a_real_state_line() {
 
 #[test]
 fn a_list_of_the_wrong_length_or_with_junk_is_not_guessed() {
-    assert_eq!(sections_of("kind=state rpy=1,2").rpy, None);
-    assert_eq!(sections_of("kind=state rpy=1,2,3,4").rpy, None);
-    assert_eq!(sections_of("kind=state q=-").joint_pos, None);
-    assert_eq!(
-        sections_of("kind=state rpy=1,nan,x").rpy,
-        Some([1.0, 0.0, 0.0])
-    );
+    for junk in [
+        "rpy=1,2",
+        "rpy=1,2,3,4",
+        "rpy=1,nan,3",
+        "rpy=1,x,3",
+        "rpy=1,inf,3",
+        "rpy=",
+    ] {
+        let s = sections_of(&format!("kind=state {junk} acc=1,2,3"));
+        assert_eq!((s.rpy, s.skipped.as_deref()), (None, Some("rpy")), "{junk}");
+        assert_eq!(s.acc, Some([1.0, 2.0, 3.0]), "the other fields are used");
+    }
+    for junk in ["soc=nan", "soc=x", "batt_v=inf"] {
+        let s = sections_of(&format!("kind=state {junk} batt_c=31"));
+        assert!(s.skipped.is_some(), "{junk}");
+        assert_eq!((s.battery.soc, s.battery.temperature), (None, Some(31.0)));
+    }
+}
+
+#[test]
+fn what_the_controller_says_it_does_not_know_is_not_junk() {
+    let s = sections_of("kind=state q=- motor_c=?,?,?,?,?,?,?,?,?,?,?,? soc=- batt_v=?");
+    assert_eq!((s.joint_pos, s.joint_temp), (None, Some([0.0; NUM_DOF])));
+    assert_eq!(s.battery, Battery::default());
+    assert_eq!((s.skipped, s.unseen_joints), (None, 0));
+
+    let s = sections_of("kind=state q=?,1,?,1,1,1,1,1,1,1,1,1 rpy=?,2,3");
+    assert_eq!(s.joint_pos.map(|q| (q[0], q[1])), Some((0.0, 1.0)));
+    assert_eq!((s.unseen_joints, s.skipped), (0b101, None));
+    assert_eq!(s.rpy, Some([0.0, 2.0, 3.0]));
+}
+
+#[test]
+fn battery_values_are_read() {
     let battery = sections_of("kind=state soc=87.5 batt_v=50.1 batt_a=-3.2 batt_c=31").battery;
     assert_eq!(
         (

@@ -111,8 +111,9 @@ pub struct Battery {
     pub temperature: Option<f32>,
 }
 
-/// A `kind=state` datagram. A list is None unless it holds exactly the expected number of
-/// items; an item the controller does not know (`?`) reads 0.
+/// A `kind=state` datagram, or what a sensor stream datagram says of the same things. A list is
+/// None unless it holds exactly the expected number of items; an item the controller does not
+/// know (`?`) reads 0.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sections {
     pub rpy: Option<[f32; 3]>,
@@ -126,6 +127,11 @@ pub struct Sections {
     /// 4 under voltage, 5 temperature sensor broken, 6 link timeout, 7 other
     pub joint_err: Option<[i32; NUM_DOF]>,
     pub battery: Battery,
+    /// Bit i: the controller has had no feedback from joint i yet, its values read 0
+    pub unseen_joints: u16,
+    /// The part that was there but could not be read and is left out (the last one, when
+    /// several): a field's name, or why
+    pub skipped: Option<String>,
 }
 
 impl Sections {
@@ -160,8 +166,9 @@ pub enum Telemetry {
 /// Parses one telemetry datagram. Only its first line counts: the controller sends one line
 /// each.
 ///
-/// Parsing is defensive and total: any text gives a [`Telemetry`], never a panic, and a list
-/// of the wrong length is skipped instead of producing garbage; other fields in the same
+/// Parsing is defensive and total: any text gives a [`Telemetry`], never a panic. A field that
+/// cannot be read (a list of the wrong length, an item that is not a finite number) is left out
+/// and named in [`Sections::skipped`] instead of producing garbage; other fields in the same
 /// datagram are unaffected.
 pub fn parse_telemetry(line: &str) -> Telemetry {
     let line = line.lines().next().unwrap_or_default();
@@ -205,21 +212,31 @@ fn status<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Status {
 fn sections<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Sections {
     let mut s = Sections::default();
     for (key, text) in fields {
-        match key {
-            "rpy" => s.rpy = list(text),
-            "omega" => s.omega = list(text),
-            "acc" => s.acc = list(text),
-            "q" => s.joint_pos = list(text),
-            "dq" => s.joint_vel = list(text),
-            "tau" => s.joint_tau = list(text),
-            "motor_c" => s.joint_temp = list(text),
+        // `-`: the controller has nothing for this field
+        if text == "-" {
+            continue;
+        }
+        let read = match key {
+            "rpy" => list(text).map(|(v, _)| s.rpy = Some(v)),
+            "omega" => list(text).map(|(v, _)| s.omega = Some(v)),
+            "acc" => list(text).map(|(v, _)| s.acc = Some(v)),
+            "q" => {
+                list(text).map(|(v, unknown)| (s.joint_pos, s.unseen_joints) = (Some(v), unknown))
+            }
+            "dq" => list(text).map(|(v, _)| s.joint_vel = Some(v)),
+            "tau" => list(text).map(|(v, _)| s.joint_tau = Some(v)),
+            "motor_c" => list(text).map(|(v, _)| s.joint_temp = Some(v)),
             // f32 -> i32 `as` truncates toward zero and saturates
-            "fault" => s.joint_err = list(text).map(|v: [f32; NUM_DOF]| v.map(|code| code as i32)),
-            "soc" => s.battery.soc = text.parse().ok(),
-            "batt_v" => s.battery.voltage = text.parse().ok(),
-            "batt_a" => s.battery.current = text.parse().ok(),
-            "batt_c" => s.battery.temperature = text.parse().ok(),
-            _ => {}
+            "fault" => list(text)
+                .map(|(v, _): ([f32; NUM_DOF], _)| s.joint_err = Some(v.map(|code| code as i32))),
+            "soc" => number(text).map(|v| s.battery.soc = v),
+            "batt_v" => number(text).map(|v| s.battery.voltage = v),
+            "batt_a" => number(text).map(|v| s.battery.current = v),
+            "batt_c" => number(text).map(|v| s.battery.temperature = v),
+            _ => Some(()),
+        };
+        if read.is_none() {
+            s.skipped = Some(key.into());
         }
     }
     s
@@ -241,15 +258,30 @@ fn refusal<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Telemetry {
     }
 }
 
-/// Exactly `N` comma-separated numbers; a non-finite or unreadable item is 0.
-fn list<const N: usize>(text: &str) -> Option<[f32; N]> {
-    let mut out = [0.0; N];
+/// Exactly `N` comma-separated finite numbers, and which of them the controller does not know
+/// (`?`, bit i): those read 0. None for anything else: it is not guessed.
+fn list<const N: usize>(text: &str) -> Option<([f32; N], u16)> {
+    let (mut out, mut unknown) = ([0.0; N], 0);
     let mut items = text.split(',');
-    for slot in &mut out {
-        let value = items.next()?.parse::<f32>().unwrap_or(0.0);
-        *slot = if value.is_finite() { value } else { 0.0 };
+    for (i, slot) in out.iter_mut().enumerate() {
+        match items.next()? {
+            "?" => unknown |= 1 << i,
+            item => *slot = finite(item)?,
+        }
     }
-    items.next().is_none().then_some(out)
+    items.next().is_none().then_some((out, unknown))
+}
+
+/// One finite number, or `?` for one the controller does not know. None for anything else.
+fn number(text: &str) -> Option<Option<f32>> {
+    if text == "?" {
+        return Some(None);
+    }
+    finite(text).map(Some)
+}
+
+fn finite(text: &str) -> Option<f32> {
+    text.parse().ok().filter(|value: &f32| value.is_finite())
 }
 
 // ---------------------------------------------------------------------------

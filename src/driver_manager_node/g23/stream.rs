@@ -14,7 +14,7 @@
 //! `u32` (counts datagrams sent), stamp_us `u64`, length `u16` (the bytes that follow, exactly),
 //! then TLVs: type `u16`, length `u16`, rev `u16`, reserved `u16`, value. An unknown type or rev
 //! is skipped. A TLV whose value cannot be trusted (a number that is not finite, a code this node
-//! does not know, a count that does not fit) is skipped alone and named in [`Data::skipped`];
+//! does not know, a count that does not fit) is skipped alone and named in `Sections::skipped`;
 //! the others are used. A TLV that is absent or skipped leaves its fields `None`: nothing is
 //! kept from the datagram before. A column is a `u64` mask followed by the values; a value whose mask bit is clear is
 //! not known and reads 0, as `?` does in a text reply.
@@ -70,10 +70,6 @@ pub struct Data {
     pub tx_seq: u32,
     /// How many joints the controller reports; 0 when the datagram has no joints
     pub joint_count: u8,
-    /// Bit i: the controller has had no feedback from joint i yet, its values read 0
-    pub unseen_joints: u16,
-    /// Why a TLV of this datagram was not used (the last one, when several)
-    pub skipped: Option<&'static str>,
     pub sections: Sections,
     pub status: Status,
 }
@@ -216,7 +212,7 @@ pub fn decode(bytes: &[u8]) -> Decoded<Datagram> {
             _ => state(&mut body, &mut data.status),
         };
         if let Err(reason) = read {
-            data.skipped = Some(reason);
+            data.sections.skipped = Some(reason.into());
         }
     }
     Ok(Datagram::Data(data))
@@ -244,7 +240,7 @@ fn joints(body: &mut Reader, data: &mut Data) -> Decoded<()> {
         data.sections.joint_pos = Some(position);
         data.sections.joint_vel = Some(velocity);
         data.sections.joint_tau = Some(torque);
-        data.unseen_joints = !(seen as u16) & 0x0fff;
+        data.sections.unseen_joints = !(seen as u16) & 0x0fff;
     }
     Ok(())
 }

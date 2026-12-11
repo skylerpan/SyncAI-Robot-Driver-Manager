@@ -13,7 +13,9 @@ parameters) — it adds readers only, no published interface — and the M20's d
 `charge_status` (`std_msgs/UInt8`; the docking itself is started by the robot's own DDS service
 `/CHARGE`, which the workspace's `StartCharge` BT node calls directly) and what the M20 says of
 its own health, the latched `driver_status` (`syncai_common/DriverStatus`: motion state, emergency
-stops, fault codes, whether the robot is heard), which `syncai_robot_state` latches ERROR on.
+stops, fault codes, whether the robot is heard), which `syncai_robot_state` latches ERROR on. The G23's `motor_states` is published only from
+data whose joint positions could be read (the C++ version publishes on any joint field and fills
+the positions with 0).
 
 **The repo root is the package itself** (`package.xml` and `Cargo.toml` are at the root); the
 Workspace pulls it into `src/syncai_driver_manager` with vcstool (replacing the C++ version).

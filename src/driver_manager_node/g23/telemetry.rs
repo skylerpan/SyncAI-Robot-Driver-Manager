@@ -349,8 +349,8 @@ impl TelemetryLoop {
         if let Some(part) = &s.skipped {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] Skipping {part}: it cannot be read, so its topic is not published \
-                 from this datagram"
+                "[Telemetry] Skipping {part}: it cannot be read, so its values are left out of \
+                 this datagram (0 where the rest of their topic is still published)"
             );
         }
         if s.unseen_joints != 0 {

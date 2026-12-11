@@ -368,8 +368,9 @@ text replies are published again, at 20 Hz, with one log line each way. Nothing 
 this node for either case.
 
 A part of a datagram that cannot be trusted (a number that is not finite, a code this node does
-not know, a count that does not fit) is skipped alone, with a warning: its topic is not
-published from that datagram and the other parts are. A datagram whose structure is wrong (its
+not know, a count that does not fit) is skipped alone, with a warning, and the other parts are used. `motor_states` is published
+only when the joint positions were read; a skipped velocity, torque, temperature or fault list
+beside them reads 0 there. A datagram whose structure is wrong (its
 length, a part twice) is dropped whole. Either counts as an error in the monitor's table, and so
 does a datagram that others were lost before.
 
@@ -377,6 +378,11 @@ The text replies are read by the same rule: a `kind=state` field that cannot be 
 the wrong length, an item that is not a finite number) is skipped with a warning that names it
 and counted in the monitor's table, the other fields are used. `?` and `-` are the controller
 saying it does not know a value, not errors: an item reads 0, a battery value is left out.
+
+Two things that look like faults and are not. Each time a stream session starts, its first
+datagram has no joint feedback yet, so `No feedback yet from` names all 12 joints once. And while
+the stream comes the text replies are still read: a field of theirs that cannot be read is
+counted in the monitor's table without a log line, since their values are not published then.
 
 Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
 than this node's is dropped with a warning that names both versions, and the text replies are

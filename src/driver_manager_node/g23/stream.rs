@@ -240,7 +240,7 @@ fn joints(body: &mut Reader, data: &mut Data) -> Decoded<()> {
         data.sections.joint_pos = Some(position);
         data.sections.joint_vel = Some(velocity);
         data.sections.joint_tau = Some(torque);
-        data.sections.unseen_joints = !(seen as u16) & 0x0fff;
+        data.sections.unseen_joints = !(seen as u16) & ((1 << NUM_DOF) - 1);
     }
     Ok(())
 }

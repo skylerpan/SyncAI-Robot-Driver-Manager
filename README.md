@@ -373,6 +373,11 @@ published from that datagram and the other parts are. A datagram whose structure
 length, a part twice) is dropped whole. Either counts as an error in the monitor's table, and so
 does a datagram that others were lost before.
 
+The text replies are read by the same rule: a `kind=state` field that cannot be read (a list of
+the wrong length, an item that is not a finite number) is skipped with a warning that names it
+and counted in the monitor's table, the other fields are used. `?` and `-` are the controller
+saying it does not know a value, not errors: an item reads 0, a battery value is left out.
+
 Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
 than this node's is dropped with a warning that names both versions, and the text replies are
 used; another minor is read. Whoever changes the layout raises the version on both sides, and

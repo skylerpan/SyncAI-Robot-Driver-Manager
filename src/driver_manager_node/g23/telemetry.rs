@@ -235,7 +235,11 @@ impl TelemetryLoop {
             // datagram this node cannot read at all shows there as a parse warning.
             let line = String::from_utf8_lossy(&buf[..n]);
             let telemetry = protocol::parse_telemetry(&line);
-            let unreadable = telemetry == Telemetry::Other && !line.starts_with("kind=");
+            let unreadable = match &telemetry {
+                Telemetry::Other => !line.starts_with("kind="),
+                Telemetry::Sections(sections) => sections.skipped.is_some(),
+                _ => false,
+            };
             self.health.record_telemetry(from, unreadable);
 
             match telemetry {
@@ -286,29 +290,11 @@ impl TelemetryLoop {
         // one that datagrams were lost before
         self.health.record_telemetry(
             from,
-            data.skipped.is_some() || lost.is_some_and(|lost| lost > 0),
+            data.sections.skipped.is_some() || lost.is_some_and(|lost| lost > 0),
         );
         let Some(lost) = lost else {
             return;
         };
-        if let Some(reason) = data.skipped {
-            log_warn!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] Part of a sensor stream datagram skipped ({reason}): its topic is \
-                 not published from this datagram"
-            );
-        }
-        if data.unseen_joints != 0 {
-            let unseen: Vec<&str> = (0..NUM_DOF)
-                .filter(|joint| data.unseen_joints & (1 << joint) != 0)
-                .map(|joint| JOINT_NAMES[joint])
-                .collect();
-            log_warn!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] No feedback yet from {}: reported as 0",
-                unseen.join(", ")
-            );
-        }
         if lost > 0 {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),
@@ -360,6 +346,24 @@ impl TelemetryLoop {
     fn publish_sections(&mut self, s: &Sections) {
         // TODO: nothing acts on a joint overheat (README, "Known limitations").
         let now = Instant::now();
+        if let Some(part) = &s.skipped {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] Skipping {part}: it cannot be read, so its topic is not published \
+                 from this datagram"
+            );
+        }
+        if s.unseen_joints != 0 {
+            let unseen: Vec<&str> = (0..NUM_DOF)
+                .filter(|joint| s.unseen_joints & (1 << joint) != 0)
+                .map(|joint| JOINT_NAMES[joint])
+                .collect();
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[Telemetry] No feedback yet from {}: reported as 0",
+                unseen.join(", ")
+            );
+        }
 
         // Only while the controller says its IMU is usable: the old controller left the IMU
         // section out when its IMU was not healthy, so `imu` was not published then either

@@ -277,6 +277,14 @@ fn a_part_that_cannot_be_trusted_is_skipped_alone() {
     unknown_stop[8] = 10;
     assert_eq!(skipped(&unknown_stop).status.behavior, None);
 
+    // A code in a field this node does not use costs nothing
+    let mut unknown_outcome = STATE.concat();
+    unknown_outcome[9] = 9;
+    assert_eq!(
+        data(&[&unknown_outcome[..]]).status.behavior.as_deref(),
+        Some("rest")
+    );
+
     let thirteen = skipped(&columns(2, [1, 13, 0, 0], 13, &[ONE, ONE, ONE]));
     assert_eq!(
         (thirteen.sections.joint_pos, thirteen.joint_count),

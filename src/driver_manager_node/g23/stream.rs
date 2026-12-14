@@ -230,8 +230,7 @@ fn imu(body: &mut Reader, data: &mut Data) -> Decoded<()> {
 }
 
 fn joints(body: &mut Reader, data: &mut Data) -> Decoded<()> {
-    let [health, count, ..] = body.array::<4>()?;
-    code(health, 4)?;
+    let [_health, count, ..] = body.array::<4>()?;
     let (seen, position) = body.masked(count)?;
     let (velocity, torque) = (body.column(count)?, body.column(count)?);
     data.joint_count = count;
@@ -269,8 +268,7 @@ fn faults(body: &mut Reader, sections: &mut Sections) -> Decoded<()> {
 
 fn battery(body: &mut Reader, data: &mut Data) -> Decoded<()> {
     let [health, _packs, ..] = body.array::<4>()?;
-    let [_slot, flow, ..] = body.array::<4>()?;
-    code(flow, 3)?;
+    body.take(4)?;
     let ok = code(health, 4)? == HEALTH_OK;
     // Only what the BMS reports, as the text replies give it: a value it did not report stays
     // unknown instead of reading 0 V or 0 %
@@ -285,8 +283,7 @@ fn battery(body: &mut Reader, data: &mut Data) -> Decoded<()> {
 }
 
 fn state(body: &mut Reader, status: &mut Status) -> Decoded<()> {
-    let [stop, outcome, flags, behavior, moving_to, ..] = body.array::<8>()?;
-    code(outcome, 5)?;
+    let [stop, _outcome, flags, behavior, moving_to, ..] = body.array::<8>()?;
     let _request_seq = body.u64()?;
     let behavior = body.name(behavior)?;
     let moving_to = body.name(moving_to)?;

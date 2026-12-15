@@ -17,11 +17,12 @@
     # The controller's text operator port.
     command_target_ip: "192.168.1.120"
     command_target_port: 40020
-    # The controller's sensor stream (binary, protocol v1.0, 200 Hz): this node
-    # says hello to this port of command_target_ip once a second, and the stream
-    # comes from it. The controller sends it only when it was started with
+    # The controller's sensor stream (binary, protocol v2.0, the body IMU at about
+    # 200 Hz): this node says hello to this port of command_target_ip once a
+    # second, and the stream comes from it. The controller sends it only when it
+    # was started with
     # ROBOTDOG_SENSOR_STREAM_TARGET=<telemetry_recv_ip>:<telemetry_recv_port>;
-    # without it the text replies (20 Hz) are published, as before.
+    # without it imu comes from the text replies (20 Hz), as everything else does.
     stream_handshake_port: 40040
 
     # --- Sensor monitor's lidar row ---

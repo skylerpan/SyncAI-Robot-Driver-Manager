@@ -34,12 +34,13 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(2500);
 // that falls due on this period (20 Hz) for them. The controller's text replies are 20 Hz
 // themselves, so without the sensor stream the two topics carry the same messages.
 const MOTOR_STATES_LOW_RATE_PERIOD: Duration = Duration::from_millis(50);
-// The stream carries the battery in every datagram, the text replies in every `kind=state`
+// The text replies carry the battery in every `kind=state`
 const BATTERY_PERIOD: Duration = Duration::from_millis(100);
 // The controller stops the sensor stream 10 s after the last hello
 const HELLO_PERIOD: Duration = Duration::from_secs(1);
-// The stream is 200 Hz. While a datagram of it is younger than this the text replies' values
-// are not published, so a topic never carries two sources in turn.
+// The stream is about 200 Hz and carries the IMU only. While a datagram of it is younger than
+// this the text replies' IMU values are not published, so `imu` never carries two sources in
+// turn; everything else always comes from the text replies.
 const STREAM_FRESH: Duration = Duration::from_millis(100);
 
 /// What the telemetry thread publishes, all of it the G23's: an M20 has none of these topics but
@@ -127,11 +128,6 @@ struct TelemetryLoop {
     /// When the last stream datagram was published; None while the text replies are
     stream_at: Option<Instant>,
     link: stream::Link,
-}
-
-/// What the controller is doing is no longer known; what it said of its devices still is.
-fn forget_state(status: &mut Status) {
-    (status.behavior, status.moving_to, status.stop) = (None, None, None);
 }
 
 fn is_fresh(stream_at: Option<Instant>, now: Instant) -> bool {
@@ -247,12 +243,15 @@ impl TelemetryLoop {
                     self.status.merge(newer);
                     self.status_at = Some(Instant::now());
                 }
-                Telemetry::Sections(_) if is_fresh(self.stream_at, Instant::now()) => {}
-                Telemetry::Sections(sections) => {
-                    if self.stream_at.take().is_some() {
+                Telemetry::Sections(mut sections) => {
+                    if is_fresh(self.stream_at, Instant::now()) {
+                        // The stream carries the IMU; everything else comes from here
+                        (sections.rpy, sections.omega, sections.acc) = (None, None, None);
+                    } else if self.stream_at.take().is_some() {
                         log_warn!(
                             &self.logger,
-                            "[Telemetry] The sensor stream stopped: publishing the text replies"
+                            "[Telemetry] The sensor stream stopped: imu comes from the text \
+                             replies"
                         );
                     }
                     self.publish_sections(&sections);
@@ -286,12 +285,9 @@ impl TelemetryLoop {
             }
         };
         let lost = self.link.accept(data.session, data.tx_seq);
-        // In the monitor's table an error is a datagram with a part that could not be used, or
-        // one that datagrams were lost before
-        self.health.record_telemetry(
-            from,
-            data.sections.skipped.is_some() || lost.is_some_and(|lost| lost > 0),
-        );
+        // In the monitor's table an error is a datagram that others were lost before
+        self.health
+            .record_telemetry(from, lost.is_some_and(|lost| lost > 0));
         let Some(lost) = lost else {
             return;
         };
@@ -301,41 +297,15 @@ impl TelemetryLoop {
                 "[Telemetry] {lost} sensor stream datagrams lost"
             );
         }
-        let now = Instant::now();
         if self.stream_at.is_none() {
             log_info!(
                 &self.logger,
-                "[Telemetry] Sensor stream v{major}.{minor} from {from}: publishing it instead \
-                 of the text replies"
+                "[Telemetry] Sensor stream v{major}.{minor} from {from}: imu comes from it, \
+                 everything else from the text replies"
             );
         }
-        self.stream_at = Some(now);
-        if data.joint_count != 0 && usize::from(data.joint_count) != NUM_DOF {
-            log_warn!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] The controller reports {} joints, this node names {NUM_DOF}: \
-                 motor_states not published",
-                data.joint_count
-            );
-        }
-        if data.status.behavior.is_some() {
-            self.status_at = Some(now);
-        } else {
-            // The controller leaves its state out when it stopped for a reason this protocol
-            // version has no code for: not known this round, never taken from an older one
-            log_warn!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[Telemetry] The sensor stream carries no state this node understands (is the \
-                 controller newer than protocol v{}.{}?): mode reports motion 8 and motion \
-                 keys are not sent",
-                stream::VERSION_MAJOR,
-                stream::VERSION_MINOR
-            );
-            forget_state(&mut self.status);
-        }
-        self.status.merge(data.status);
+        self.stream_at = Some(Instant::now());
         self.publish_sections(&data.sections);
-        self.publish_mode();
     }
 
     fn publish_battery(&self, reading: &protocol::Battery) {

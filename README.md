@@ -195,7 +195,7 @@ C++ README is authoritative.
 
 | Direction | Interface |
 | --- | --- |
-| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` follows the controller: 200 Hz from its sensor stream, 20 Hz from its text replies without it), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version), M20 only: `charge_status` (`std_msgs/UInt8`, reliable + transient local depth 1; see "Driving a Lynx M20") and `driver_status` (`syncai_common/DriverStatus`, the same QoS; "What the M20 says of its own health") |
+| Publishes | `imu` (`syncai_common/IMUState`, SensorData), `motor_states` (`syncai_common/MotorStates`, SensorData), `motor_states_low_rate` (the same messages thinned to 20 Hz, SensorData; what `syncai_robot_state` and the backend subscribe — `motor_states` is 20 Hz itself, the rate of the controller's text replies; `imu` is about 200 Hz from its sensor stream, 20 Hz without it), `battery_state` (`sensor_msgs/BatteryState`, reliable depth 10), `mode` (`std_msgs/Int32MultiArray`, reliable depth 10), `safety_locked` (`std_msgs/Bool`, reliable + transient local depth 1; published at startup and whenever the safety lock changes; **Rust-only addition**, not in the C++ version), M20 only: `charge_status` (`std_msgs/UInt8`, reliable + transient local depth 1; see "Driving a Lynx M20") and `driver_status` (`syncai_common/DriverStatus`, the same QoS; "What the M20 says of its own health") |
 | Subscribes | `cmd_vel` (`geometry_msgs/Twist`) → `vel vx vy wz`; dropped (nothing sent) while the safety lock is engaged, and on a G23 held back during a motion-key sequence, a stop and an unlock. For the sensor monitor only (**Rust-only addition**, counted, never used): `monitor_lidar_topic` (default `livox/lidar`, `livox_ros_driver2/CustomMsg` or `sensor_msgs/PointCloud2` by `monitor_lidar_type`), `monitor_imu_topic` (default `livox/imu`, `sensor_msgs/Imu`), `image_raw/compressed` (`sensor_msgs/CompressedImage`), all best-effort |
 | Services | `set_motion_key`, `set_policy_mode`, `set_speed_scale`, `set_safety_lock` (`std_srvs/SetBool`: `true` engages the safety lock without sending any command, `false` releases it **and, on a G23, always asks the controller to clear its own stop** (`reset` or `resume`, by the stop's reason; an M20 has none and is sent nothing); **replaces the C++ version's `reset_safety`** (`std_srvs/Trigger`), so callers of `reset_safety` must switch) |
 | Parameters | `robot_protocol` (`g23` / `m20` / `lite3`, read-only, declared first: only that robot's own parameters are declared). G23 only: `telemetry_recv_ip/port`, `command_target_ip/port`, `stream_handshake_port` (read-only), `scale_fwd` / `scale_back` / `scale_left` / `scale_right` / `scale_turn_l` / `scale_turn_r` (>= 0, changeable at runtime with `ros2 param set` or `set_speed_scale`; never written back to the YAML). M20 only: `motion_host_ip/port`, `max_vx` / `max_vy` / `max_wz`, `cmd_timeout`, `battery_topic` (read-only; see "Driving a Lynx M20"). Lite3 only: `motion_host_ip/port`, `state_port`, `cmd_timeout` (read-only; see "Driving a Lite3"). All: `monitor_report_period` / `monitor_telemetry_timeout` / `monitor_lidar_timeout` / `monitor_imu_timeout` / `monitor_camera_timeout` / `monitor_command_idle` (seconds, read-only; see below), `monitor_lidar_topic` / `monitor_lidar_type` / `monitor_imu_topic` (read-only; see below) |
@@ -345,7 +345,7 @@ Protection), component 0x0`).
 
 On a G23 the node talks to SyncAI-Device-MotorControl through its text operator port:
 commands are lines, and the controller sends `key=value` replies back (`kind=status` on change
-and once a second, `kind=state` 20 times a second). The same values also come, 200 times a
+and once a second, `kind=state` 20 times a second). The body IMU also comes, about 200 times a
 second, on the controller's binary sensor stream when it is switched on (below). Navigation-facing behaviour is meant to be what it was with `g2_deploy_rs`; the
 differences the node cannot hide are listed here. The controller needs no extra setting.
 
@@ -356,44 +356,36 @@ The controller answers whoever sent it a datagram last: with nothing else to say
 the node sends one empty line (a single newline), which the controller counts as "someone spoke"
 but not as an input.
 
-**The sensor stream (protocol v1.0).** A one-way binary UDP stream, 200 Hz, with the IMU, the
-joints, their temperatures and faults, the battery and the controller's state in one datagram
-(`g23/stream.rs` has the layout). The controller sends it only when it was started with
+**The sensor stream (protocol v2.0).** A one-way binary UDP stream that carries each new frame
+of the body IMU, about 200 a second, and nothing else. Its format and behaviour are the
+controller's: `docs/sensor_stream.md` in SyncAI-Device-MotorControl is the specification, and
+this node follows it. The controller sends the stream only when it was started with
 `ROBOTDOG_SENSOR_STREAM_TARGET=<telemetry_recv_ip>:<telemetry_recv_port>`, and only while this
 node's hello (once a second, to `stream_handshake_port`, default 40040) keeps arriving: it stops
-10 s after the last one. While the stream comes, `imu`, `motor_states` and `mode` are published
-from it at 200 Hz (`motor_states_low_rate` stays 20 Hz) and the text replies' values are not
-published; their status and refusals are still read. 100 ms without a stream datagram and the
-text replies are published again, at 20 Hz, with one log line each way. Nothing has to be set on
-this node for either case.
+10 s after the last one. While the stream comes, `imu` is published from it and the text
+replies' IMU values are not; `motor_states`, `battery_state` and `mode` always come from the
+text replies, at their 20 Hz. 100 ms without a stream datagram and `imu` comes from the text
+replies again, with one log line each way. Nothing has to be set on this node for either case.
 
-A part of a datagram that cannot be trusted (a number that is not finite, a code this node does
-not know, a count that does not fit) is skipped alone, with a warning, and the other parts are used. `motor_states` is published
-only when the joint positions were read; a skipped velocity, torque, temperature or fault list
-beside them reads 0 there. A datagram whose structure is wrong (its
-length, a part twice) is dropped whole. Either counts as an error in the monitor's table, and so
-does a datagram that others were lost before.
+A frame whose health is not Ok is not used. A datagram with a number that is not finite, a
+health code or a mask bit the format does not have, a wrong length or the IMU twice is dropped
+whole and counted as an error in the monitor's table, and so is a datagram that others were
+lost before. A part of a type or revision this node does not know is skipped.
 
-The text replies are read by the same rule: a `kind=state` field that cannot be read (a list of
+In the text replies a `kind=state` field that cannot be read (a list of
 the wrong length, an item that is not a finite number) is skipped with a warning that names it
-and counted in the monitor's table, the other fields are used. `?` and `-` are the controller
+and counted in the monitor's table, the other fields are used. `motor_states` is published
+only when the joint positions were read; a skipped velocity, torque, temperature or fault list
+beside them reads 0 there. `?` and `-` are the controller
 saying it does not know a value, not errors: an item reads 0, a battery value is left out.
-
-Two things that look like faults and are not. Each time a stream session starts, its first
-datagram has no joint feedback yet, so `No feedback yet from` names all 12 joints once. And while
-the stream comes the text replies are still read: a field of theirs that cannot be read is
-counted in the monitor's table without a log line, since their values are not published then.
 
 Every datagram carries the protocol version (major, minor) in its bytes 4 and 5. Another major
 than this node's is dropped with a warning that names both versions, and the text replies are
-used; another minor is read. Whoever changes the layout raises the version on both sides, and
-the byte vectors in `g23/tests/stream.rs` with it. A datagram is used only from the session the controller confirmed in its reply to this node's
+used; another minor is read. The byte vectors in `g23/tests/stream.rs` are the examples of the
+specification's section 8. A datagram is used only from the session the controller confirmed in its reply to this node's
 last hello (the reply echoes the hello's nonce), and only if it is newer than the last one
 (`tx_seq`): a restarted controller is followed after the next handshake, within a second.
-A datagram without the controller's state (the controller leaves it out when it stopped for a
-reason this protocol version has no code for) is not filled in from an older one: `mode`
-reports motion 8, motion keys are not sent, and a warning says so. `battery_state` (10 Hz) is
-published only from a datagram that carries a battery reading.
+`battery_state` is published 10 times a second while the controller says its BMS is usable.
 
 **Not together with the controller's web operator.** The two take the replies from each other
 (the web operator sends the same empty line once a second even with no page open). Measured with
@@ -427,7 +419,8 @@ table is on `Commander`.
 
 | Interface | Before | Now |
 |---|---|---|
-| `imu`, `motor_states`, `mode` rate | ~200 Hz | ~20 Hz (the rate of the controller's text replies) |
+| `imu` rate | ~200 Hz | ~200 Hz from the sensor stream; ~20 Hz without it |
+| `motor_states`, `mode` rate | ~200 Hz | ~20 Hz (the rate of the controller's text replies; the stream carries the IMU only) |
 | a values line too long for one datagram | did not happen | the controller cuts it between fields and each part is read on its own: `imu` is published only from the part with the attitude and `motor_states` only from the part with the positions, **with 0 for any velocity, torque, temperature or fault code that went into another part** (also 0 for angular rate / acceleration). Not seen in simulation (a line is about 700 bytes, the limit about 1500); not measured on the robot |
 | `set_motion_key "3"` (damping) | sent | fails, nothing sent: the controller has no damping behavior |
 | `set_motion_key "5"` (MPC / LMA) | sent | fails, nothing sent, until the controller has LMA |
